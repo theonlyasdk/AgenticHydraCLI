@@ -56,6 +56,10 @@ pub enum AgentEvent {
     UsageUpdate {
         usage: Usage,
     },
+    RateLimitWait {
+        wait_ms: u64,
+    },
+    RateLimitCleared,
     PermissionNeeded(PermissionRequest),
     TurnFinished {
         cancelled: bool,

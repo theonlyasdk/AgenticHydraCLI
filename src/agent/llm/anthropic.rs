@@ -5,8 +5,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, ToolSpec};
+use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, StreamError, ToolSpec};
 use crate::agent::message::{ChatMessage, Role, ToolCall, Usage};
+use crate::agent::rate_limits::{note_response_headers, rate_limit_wait_ms};
 use crate::config::providers::find_preset;
 use crate::config::secrets::redact_secret;
 
@@ -123,7 +124,7 @@ pub async fn stream_chat(
     tools: &[ToolSpec],
     tx: mpsc::UnboundedSender<StreamDelta>,
     cancel: CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     let key = runtime
         .api_key
         .as_deref()
@@ -160,11 +161,46 @@ pub async fn stream_chat(
 
     if !resp.status().is_success() {
         let status = resp.status();
+        let retry_after_hdr = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let reset_hdr = resp
+            .headers()
+            .get("anthropic-ratelimit-requests-reset")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let text = resp.text().await.unwrap_or_default();
-        return Err(redact_secret(
+        let message = redact_secret(
             &format!("HTTP {status}: {}", text.chars().take(200).collect::<String>()),
             Some(key),
-        ));
+        );
+        if status.as_u16() == 429 {
+            let wait_ms = rate_limit_wait_ms(
+                &runtime.provider_id,
+                retry_after_hdr.as_deref(),
+                reset_hdr.as_deref(),
+                &text,
+            );
+            return Err(StreamError::RateLimited {
+                message,
+                retry_after_ms: wait_ms,
+            });
+        }
+        return Err(StreamError::Other(message));
+    }
+
+    if runtime.rate_limit.prevent {
+        let rem = resp
+            .headers()
+            .get("anthropic-ratelimit-requests-remaining")
+            .and_then(|v| v.to_str().ok());
+        let reset = resp
+            .headers()
+            .get("anthropic-ratelimit-requests-reset")
+            .and_then(|v| v.to_str().ok());
+        note_response_headers(&runtime.provider_id, rem, reset);
     }
 
     let mut byte_stream = resp.bytes_stream();

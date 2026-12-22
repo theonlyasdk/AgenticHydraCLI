@@ -25,6 +25,9 @@ pub enum SettingId {
     RelativeTime,
     ContextWindow,
     MaxOutputTokens,
+    PreventRateLimits,
+    ResumeOnRateLimit,
+    RequestsPerMinute,
     VisionModel,
     FastModel,
 }
@@ -87,6 +90,21 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
         description: "Maximum completion tokens requested per model turn.",
     },
     SettingItem {
+        id: SettingId::PreventRateLimits,
+        label: "Prevent Rate Limits",
+        description: "Shared sliding-window request pacer with 5% headroom and proactive header throttling (NIM: 40, Gemini/Groq: 30, others: 60 RPM).",
+    },
+    SettingItem {
+        id: SettingId::ResumeOnRateLimit,
+        label: "Resume on Rate Limit",
+        description: "Automatically wait for Retry-After / reset headers on HTTP 429 and resume up to 3 times.",
+    },
+    SettingItem {
+        id: SettingId::RequestsPerMinute,
+        label: "Requests / Minute",
+        description: "'auto' follows the provider's documented budget. Override globally if your tier differs.",
+    },
+    SettingItem {
         id: SettingId::VisionModel,
         label: "Vision Model Route",
         description: "Auto-switch to this model when [Image N] media is attached (default: same as active model).",
@@ -129,6 +147,18 @@ pub fn setting_value(app: &App, id: SettingId) -> (String, Color) {
             TEXT_PRIMARY,
         ),
         SettingId::MaxOutputTokens => (app.config.max_output_tokens.to_string(), TEXT_PRIMARY),
+        SettingId::PreventRateLimits => on_off(app.config.prevent_rate_limits),
+        SettingId::ResumeOnRateLimit => on_off(app.config.resume_on_rate_limit),
+        SettingId::RequestsPerMinute => {
+            if app.config.requests_per_minute == 0 {
+                let doc = crate::agent::rate_limits::documented_rpm(&app.config.active_provider)
+                    .map(|r| format!("auto ({r} rpm)"))
+                    .unwrap_or_else(|| "auto (unlimited)".to_string());
+                (doc, ACCENT_BRIGHT)
+            } else {
+                (format!("{} rpm", app.config.requests_per_minute), TEXT_PRIMARY)
+            }
+        }
         SettingId::VisionModel => (
             app.config
                 .vision_model
@@ -156,6 +186,7 @@ fn on_off(v: bool) -> (String, Color) {
 
 const CONTEXT_CHOICES: &[u64] = &[32_000, 64_000, 128_000, 200_000, 256_000];
 const MAX_OUT_CHOICES: &[u32] = &[2048, 4096, 8192, 16384];
+const RPM_CHOICES: &[u32] = &[0, 10, 20, 30, 40, 60, 120];
 
 pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
     match id {
@@ -221,6 +252,26 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
                 cur - 1
             };
             app.config.max_output_tokens = MAX_OUT_CHOICES[next];
+        }
+        SettingId::PreventRateLimits => {
+            app.config.prevent_rate_limits = !app.config.prevent_rate_limits;
+        }
+        SettingId::ResumeOnRateLimit => {
+            app.config.resume_on_rate_limit = !app.config.resume_on_rate_limit;
+        }
+        SettingId::RequestsPerMinute => {
+            let cur = RPM_CHOICES
+                .iter()
+                .position(|&c| c == app.config.requests_per_minute)
+                .unwrap_or(0);
+            let next = if forward {
+                (cur + 1) % RPM_CHOICES.len()
+            } else if cur == 0 {
+                RPM_CHOICES.len() - 1
+            } else {
+                cur - 1
+            };
+            app.config.requests_per_minute = RPM_CHOICES[next];
         }
         SettingId::VisionModel => {
             let models = app.model_modal.models.clone();

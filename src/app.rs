@@ -14,6 +14,7 @@ use crate::agent::message::{
     ImageAttachment, NoticeLevel, ToolCallEntry, ToolStatus, TranscriptItem, TranscriptKind, Usage,
 };
 use crate::agent::prompt::build_system_prompt;
+use crate::agent::rate_limits::{is_rate_limit_notice, rate_limit_notice, RateLimitPolicy};
 use crate::agent::snapshots::FileSnapshot;
 use crate::agent::{spawn_agent_turn, spawn_btw_query, AgentTurnParams};
 use crate::commands::custom::{interpolate_template, load_custom_commands, CustomPromptCommand};
@@ -887,6 +888,12 @@ impl App {
             model,
             max_output_tokens: 256,
             thinking_enabled: false,
+            rate_limit: RateLimitPolicy::for_provider(
+                preset.id,
+                self.config.prevent_rate_limits,
+                self.config.resume_on_rate_limit,
+                self.config.requests_per_minute,
+            ),
         };
         spawn_generate_commit_message(runtime, diff, recent_log, self.app_tx.clone());
     }
@@ -1367,6 +1374,12 @@ impl App {
             model: routed_model,
             max_output_tokens: self.config.max_output_tokens,
             thinking_enabled: self.config.thinking_enabled,
+            rate_limit: RateLimitPolicy::for_provider(
+                preset.id,
+                self.config.prevent_rate_limits,
+                self.config.resume_on_rate_limit,
+                self.config.requests_per_minute,
+            ),
         };
 
         spawn_agent_turn(
@@ -1650,6 +1663,12 @@ impl App {
                             model,
                             max_output_tokens: 512,
                             thinking_enabled: false,
+                            rate_limit: RateLimitPolicy::for_provider(
+                                preset.id,
+                                self.config.prevent_rate_limits,
+                                self.config.resume_on_rate_limit,
+                                self.config.requests_per_minute,
+                            ),
                         };
                         spawn_btw_query(runtime, arg.to_string(), self.app_tx.clone());
                     }
@@ -2165,6 +2184,18 @@ impl App {
                 if usage.input_tokens > 0 {
                     self.context_tokens = usage.input_tokens + usage.output_tokens;
                 }
+            }
+            AgentEvent::RateLimitWait { wait_ms } => {
+                let msg = rate_limit_notice(wait_ms);
+                self.transcript.retain(|item| !matches!(&item.kind, TranscriptKind::Notice { text, .. } if is_rate_limit_notice(text)));
+                self.push_item(TranscriptKind::Notice {
+                    level: NoticeLevel::Warn,
+                    text: msg.clone(),
+                });
+                self.anim.show_toast(msg, ToastLevel::Warn, Duration::from_millis(wait_ms.min(5000)));
+            }
+            AgentEvent::RateLimitCleared => {
+                self.transcript.retain(|item| !matches!(&item.kind, TranscriptKind::Notice { text, .. } if is_rate_limit_notice(text)));
             }
             AgentEvent::PermissionNeeded(req) => {
                 self.pending_permission = Some(req);

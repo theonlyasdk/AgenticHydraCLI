@@ -126,6 +126,15 @@ pub struct AppConfig {
     pub verify_command: Option<String>,
     #[serde(default)]
     pub verify_enabled: bool,
+    /// Shared sliding-window request pacing per provider (matches Android AgenticHydra).
+    #[serde(default = "default_true")]
+    pub prevent_rate_limits: bool,
+    /// Automatically wait and resume after HTTP 429 rate limits.
+    #[serde(default = "default_true")]
+    pub resume_on_rate_limit: bool,
+    /// 0 follows provider default (NIM: 40, Gemini/Groq: 30, others: 60, local: unlimited).
+    #[serde(default)]
+    pub requests_per_minute: u32,
     /// Optional MCP stdio servers (`[[mcp_servers]]` in config.toml).
     #[serde(default)]
     pub mcp_servers: Vec<crate::agent::mcp::McpServerConfig>,
@@ -163,6 +172,9 @@ impl Default for AppConfig {
             fast_model: None,
             verify_command: None,
             verify_enabled: false,
+            prevent_rate_limits: true,
+            resume_on_rate_limit: true,
+            requests_per_minute: 0,
             mcp_servers: Vec::new(),
             providers: BTreeMap::new(),
         }

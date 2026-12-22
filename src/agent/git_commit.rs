@@ -99,6 +99,14 @@ pub fn spawn_generate_commit_message(
             acc
         });
 
+        if runtime.rate_limit.prevent {
+            let _ = crate::agent::rate_limits::acquire(
+                &runtime.provider_id,
+                runtime.rate_limit.rpm,
+                &cancel,
+            )
+            .await;
+        }
         let res = stream_chat(&client, &runtime, &msgs, &[], tx, cancel).await;
         let text = collect.await.unwrap_or_default();
         match res {
@@ -111,7 +119,7 @@ pub fn spawn_generate_commit_message(
                 let _ = app_tx.send(AppEvent::CommitGenerated(Ok(cleaned)));
             }
             Err(e) => {
-                let _ = app_tx.send(AppEvent::CommitGenerated(Err(e)));
+                let _ = app_tx.send(AppEvent::CommitGenerated(Err(e.to_string())));
             }
         }
     });

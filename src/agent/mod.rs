@@ -4,6 +4,7 @@ pub mod mcp;
 pub mod memory;
 pub mod message;
 pub mod prompt;
+pub mod rate_limits;
 pub mod snapshots;
 pub mod tools;
 
@@ -14,10 +15,11 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::llm::{build_http_client, stream_chat, ProviderRuntime, StreamDelta};
+use crate::agent::llm::{build_http_client, stream_chat, ProviderRuntime, StreamDelta, StreamError};
 use crate::agent::message::{
     estimate_tokens_from_chars, ChatMessage, ToolCall, ToolStatus, Usage,
 };
+use crate::agent::rate_limits::{acquire as pace_acquire, note_rate_limited};
 use crate::agent::tools::{
     execute_tool, format_args_preview, is_dangerous_command, is_mutating_tool, tool_specs,
 };
@@ -58,80 +60,133 @@ pub fn spawn_agent_turn(params: AgentTurnParams, app_tx: mpsc::UnboundedSender<A
                 return;
             }
 
-            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
-            let runtime_clone = params.runtime.clone();
-            let msgs_clone = messages.clone();
-            let specs_clone = specs.clone();
-            let client_clone = client.clone();
-            let cancel_clone = cancel.clone();
-
-            let stream_task = tokio::spawn(async move {
-                stream_chat(
-                    &client_clone,
-                    &runtime_clone,
-                    &msgs_clone,
-                    &specs_clone,
-                    delta_tx,
-                    cancel_clone,
-                )
-                .await
-            });
-
             let mut assistant_text = String::new();
             let mut thinking_text = String::new();
-            let mut thinking_started: Option<Instant> = None;
             let mut tool_calls: Vec<ToolCall> = Vec::new();
             let mut step_usage = Usage::default();
+            let mut attempts: u32 = 0;
+            let mut waited_for_limit = false;
 
-            while let Some(delta) = delta_rx.recv().await {
-                match delta {
-                    StreamDelta::Thinking(chunk) => {
-                        if thinking_started.is_none() {
-                            thinking_started = Some(Instant::now());
-                        }
-                        thinking_text.push_str(&chunk);
-                        if params.runtime.thinking_enabled {
-                            let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDelta {
-                                text: chunk,
-                            }));
-                        }
-                    }
-                    StreamDelta::Text(chunk) => {
-                        if let Some(started) = thinking_started.take() {
-                            let est_tokens = estimate_tokens_from_chars(thinking_text.len());
+            let stream_res: Result<(), String> = loop {
+                attempts += 1;
+                if params.runtime.rate_limit.prevent
+                    && !pace_acquire(
+                        &params.runtime.provider_id,
+                        params.runtime.rate_limit.rpm,
+                        &cancel,
+                    )
+                    .await
+                {
+                    break Ok(());
+                }
+
+                let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
+                let runtime_clone = params.runtime.clone();
+                let msgs_clone = messages.clone();
+                let specs_clone = specs.clone();
+                let client_clone = client.clone();
+                let cancel_clone = cancel.clone();
+
+                let stream_task = tokio::spawn(async move {
+                    stream_chat(
+                        &client_clone,
+                        &runtime_clone,
+                        &msgs_clone,
+                        &specs_clone,
+                        delta_tx,
+                        cancel_clone,
+                    )
+                    .await
+                });
+
+                assistant_text.clear();
+                thinking_text.clear();
+                tool_calls.clear();
+                step_usage = Usage::default();
+                let mut thinking_started: Option<Instant> = None;
+
+                while let Some(delta) = delta_rx.recv().await {
+                    match delta {
+                        StreamDelta::Thinking(chunk) => {
+                            if thinking_started.is_none() {
+                                thinking_started = Some(Instant::now());
+                            }
+                            thinking_text.push_str(&chunk);
                             if params.runtime.thinking_enabled {
-                                let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDone {
-                                    elapsed: started.elapsed(),
-                                    tokens: est_tokens,
+                                let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDelta {
+                                    text: chunk,
                                 }));
                             }
                         }
-                        assistant_text.push_str(&chunk);
-                        let _ = app_tx.send(AppEvent::Agent(AgentEvent::TextDelta { text: chunk }));
+                        StreamDelta::Text(chunk) => {
+                            if let Some(started) = thinking_started.take() {
+                                let est_tokens = estimate_tokens_from_chars(thinking_text.len());
+                                if params.runtime.thinking_enabled {
+                                    let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDone {
+                                        elapsed: started.elapsed(),
+                                        tokens: est_tokens,
+                                    }));
+                                }
+                            }
+                            assistant_text.push_str(&chunk);
+                            let _ = app_tx.send(AppEvent::Agent(AgentEvent::TextDelta { text: chunk }));
+                        }
+                        StreamDelta::ToolCallComplete(tc) => {
+                            tool_calls.push(tc);
+                        }
+                        StreamDelta::Usage(u) => {
+                            step_usage.add_assign(u);
+                        }
+                        StreamDelta::Done => {}
                     }
-                    StreamDelta::ToolCallComplete(tc) => {
-                        tool_calls.push(tc);
-                    }
-                    StreamDelta::Usage(u) => {
-                        step_usage.add_assign(u);
-                    }
-                    StreamDelta::Done => {}
                 }
-            }
 
-            if let Some(started) = thinking_started.take() {
-                let est_tokens = estimate_tokens_from_chars(thinking_text.len());
-                if params.runtime.thinking_enabled {
-                    let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDone {
-                        elapsed: started.elapsed(),
-                        tokens: est_tokens,
-                    }));
+                if let Some(started) = thinking_started.take() {
+                    let est_tokens = estimate_tokens_from_chars(thinking_text.len());
+                    if params.runtime.thinking_enabled {
+                        let _ = app_tx.send(AppEvent::Agent(AgentEvent::ThinkingDone {
+                            elapsed: started.elapsed(),
+                            tokens: est_tokens,
+                        }));
+                    }
                 }
-            }
 
-            let stream_res = stream_task
-                .await
-                .unwrap_or_else(|e| Err(format!("Stream task panicked: {e}")));
+                let attempt_res = stream_task
+                    .await
+                    .unwrap_or_else(|e| Err(StreamError::Other(format!("Stream task panicked: {e}"))));
+
+                match attempt_res {
+                    Ok(()) => {
+                        if waited_for_limit {
+                            let _ = app_tx.send(AppEvent::Agent(AgentEvent::RateLimitCleared));
+                        }
+                        break Ok(());
+                    }
+                    Err(StreamError::RateLimited { message, retry_after_ms }) => {
+                        note_rate_limited(&params.runtime.provider_id, retry_after_ms);
+                        if !params.runtime.rate_limit.resume
+                            || attempts > params.runtime.rate_limit.max_retries
+                        {
+                            break Err(format!(
+                                "{message} (retries exhausted after {} attempts)",
+                                attempts.saturating_sub(1)
+                            ));
+                        }
+                        waited_for_limit = true;
+                        let _ = app_tx.send(AppEvent::Agent(AgentEvent::RateLimitWait {
+                            wait_ms: retry_after_ms,
+                        }));
+                        // When prevention pacing is off, sleep explicitly here; otherwise acquire() enforces blocked_until.
+                        if !params.runtime.rate_limit.prevent {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break Ok(()),
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms)) => {}
+                            }
+                        }
+                    }
+                    Err(StreamError::Other(msg)) => break Err(msg),
+                }
+            };
 
             if cancel.is_cancelled() {
                 let _ = app_tx.send(AppEvent::Agent(AgentEvent::TurnFinished {
@@ -334,6 +389,9 @@ pub fn spawn_btw_query(
             }
         });
 
+        if runtime.rate_limit.prevent {
+            let _ = pace_acquire(&runtime.provider_id, runtime.rate_limit.rpm, &cancel).await;
+        }
         let res = stream_chat(&client, &runtime, &msgs, &[], tx, cancel).await;
         let _ = forward.await;
         match res {
@@ -341,7 +399,9 @@ pub fn spawn_btw_query(
                 let _ = app_tx.send(AppEvent::Agent(AgentEvent::BtwDone));
             }
             Err(e) => {
-                let _ = app_tx.send(AppEvent::Agent(AgentEvent::BtwError { message: e }));
+                let _ = app_tx.send(AppEvent::Agent(AgentEvent::BtwError {
+                    message: e.to_string(),
+                }));
             }
         }
     });

@@ -5,8 +5,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, ToolSpec};
+use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, StreamError, ToolSpec};
 use crate::agent::message::{ChatMessage, Role, ToolCall, Usage};
+use crate::agent::rate_limits::{note_response_headers, rate_limit_wait_ms, retry_hint_from_body_ms};
 use crate::config::secrets::redact_secret;
 
 #[derive(Default)]
@@ -101,7 +102,7 @@ pub async fn stream_chat(
     tools: &[ToolSpec],
     tx: mpsc::UnboundedSender<StreamDelta>,
     cancel: CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     let url = format!("{}/chat/completions", runtime.base_url.trim_end_matches('/'));
     let mut body = json!({
         "model": runtime.model,
@@ -140,10 +141,31 @@ pub async fn stream_chat(
         };
 
         if res.status().is_success() {
+            if runtime.rate_limit.prevent {
+                let remaining = res
+                    .headers()
+                    .get("x-ratelimit-remaining-requests")
+                    .and_then(|v| v.to_str().ok());
+                let reset = res
+                    .headers()
+                    .get("x-ratelimit-reset-requests")
+                    .and_then(|v| v.to_str().ok());
+                note_response_headers(&runtime.provider_id, remaining, reset);
+            }
             break res;
         }
 
         let status = res.status();
+        let retry_after_hdr = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let reset_hdr = res
+            .headers()
+            .get("x-ratelimit-reset-requests")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let err_text = res.text().await.unwrap_or_default();
         if include_usage
             && (status.as_u16() == 400 || status.as_u16() == 422)
@@ -154,10 +176,23 @@ pub async fn stream_chat(
         }
 
         let snippet = extract_error_message(&err_text);
-        return Err(redact_secret(
+        let message = redact_secret(
             &format!("HTTP {status}: {snippet}"),
             runtime.api_key.as_deref(),
-        ));
+        );
+        if status.as_u16() == 429 {
+            let wait_ms = rate_limit_wait_ms(
+                &runtime.provider_id,
+                retry_after_hdr.as_deref(),
+                reset_hdr.as_deref(),
+                &err_text,
+            );
+            return Err(StreamError::RateLimited {
+                message,
+                retry_after_ms: wait_ms,
+            });
+        }
+        return Err(StreamError::Other(message));
     };
 
     let mut byte_stream = resp.bytes_stream();
@@ -194,12 +229,12 @@ pub async fn stream_chat(
         };
 
         for payload in parser.push_str(&text) {
-            process_sse_payload(&payload, &mut partial_tools, &tx)?;
+            process_sse_payload(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
         }
     }
 
     for payload in parser.finish() {
-        process_sse_payload(&payload, &mut partial_tools, &tx)?;
+        process_sse_payload(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
     }
 
     for (_, pt) in partial_tools {
@@ -226,9 +261,10 @@ pub async fn stream_chat(
 
 fn process_sse_payload(
     payload: &str,
+    provider_id: &str,
     partial_tools: &mut BTreeMap<usize, PartialToolCall>,
     tx: &mpsc::UnboundedSender<StreamDelta>,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     let trimmed = payload.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
         return Ok(());
@@ -244,7 +280,16 @@ fn process_sse_payload(
             .get("message")
             .and_then(|m| m.as_str())
             .unwrap_or("Unknown provider error");
-        return Err(msg.to_string());
+        let lower = msg.to_lowercase();
+        if lower.contains("rate limit") || lower.contains("429") || lower.contains("too many requests") {
+            let wait_ms = retry_hint_from_body_ms(&err.to_string())
+                .unwrap_or_else(|| crate::agent::rate_limits::default_rate_limit_wait_ms(provider_id));
+            return Err(StreamError::RateLimited {
+                message: msg.to_string(),
+                retry_after_ms: wait_ms,
+            });
+        }
+        return Err(StreamError::Other(msg.to_string()));
     }
 
     if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
@@ -402,18 +447,21 @@ mod tests {
 
         process_sse_payload(
             r#"{"choices":[{"delta":{"reasoning_content":"Step 1. "}}]}"#,
+            "nvidia_nim",
             &mut partial,
             &tx,
         )
         .unwrap();
         process_sse_payload(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Read","arguments":"{\"path\":"}}]}}]}"#,
+            "nvidia_nim",
             &mut partial,
             &tx,
         )
         .unwrap();
         process_sse_payload(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}}]}}]}"#,
+            "nvidia_nim",
             &mut partial,
             &tx,
         )

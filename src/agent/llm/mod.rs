@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::message::{ChatMessage, ToolCall, Usage};
+use crate::agent::rate_limits::RateLimitPolicy;
 use crate::config::providers::ApiStyle;
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,27 @@ pub struct ProviderRuntime {
     pub model: String,
     pub max_output_tokens: u32,
     pub thinking_enabled: bool,
+    pub rate_limit: RateLimitPolicy,
+}
+
+#[derive(Debug)]
+pub enum StreamError {
+    RateLimited { message: String, retry_after_ms: u64 },
+    Other(String),
+}
+
+impl From<String> for StreamError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RateLimited { message, .. } | Self::Other(message) => write!(f, "{message}"),
+        }
+    }
 }
 
 pub fn build_http_client() -> reqwest::Client {
@@ -60,7 +82,7 @@ pub async fn stream_chat(
     tools: &[ToolSpec],
     tx: mpsc::UnboundedSender<StreamDelta>,
     cancel: CancellationToken,
-) -> Result<(), String> {
+) -> Result<(), StreamError> {
     match runtime.api_style {
         ApiStyle::OpenAiCompat => {
             openai_compat::stream_chat(client, runtime, messages, tools, tx, cancel).await
