@@ -13,6 +13,7 @@ pub struct ProviderPreset {
     pub env_var: &'static str,
     pub api_style: ApiStyle,
     pub key_hint: &'static str,
+    #[allow(dead_code)]
     pub docs_url: &'static str,
     pub requires_key: bool,
     pub fallback_models: &'static [&'static str],

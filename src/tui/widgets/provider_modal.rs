@@ -17,7 +17,7 @@ use crate::tui::theme::{
 pub fn centered_rect(area: Rect, pct_w: u16, pct_h: u16, anim_progress: f32) -> Rect {
     let p = ease_out_cubic(anim_progress);
     let target_w = ((area.width as u32 * pct_w as u32) / 100).clamp(50, 102) as u16;
-    let target_h = ((area.height as u32 * pct_h as u32) / 100).clamp(20, 30) as u16;
+    let target_h = ((area.height as u32 * pct_h as u32) / 100).clamp(18, 28) as u16;
     let w = target_w.min(area.width.saturating_sub(2));
     let h = ((target_h as f32) * (0.72 + 0.28 * p)).round().max(12.0) as u16;
     let h = h.min(area.height.saturating_sub(2));
@@ -26,13 +26,15 @@ pub fn centered_rect(area: Rect, pct_w: u16, pct_h: u16, anim_progress: f32) -> 
     Rect::new(x, y, w, h)
 }
 
+/// Calm, minimalist `/providers` dialog matching the AGY Settings aesthetic:
+/// one outer border, flat provider list, clean underlined rows (no nested boxes).
 pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
-    let modal_rect = centered_rect(area, 86, 84, app.anim.modal_progress);
+    let modal_rect = centered_rect(area, 82, 68, app.anim.modal_progress);
     frame.render_widget(Clear, modal_rect);
 
     let outer = Block::default()
         .title(Span::styled(
-            " ◈ Providers & API Keys ",
+            " Providers ",
             Style::default()
                 .fg(ACCENT_BRIGHT)
                 .add_modifier(Modifier::BOLD),
@@ -51,28 +53,19 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(24), Constraint::Min(28)])
-        .split(inner);
+        .constraints([Constraint::Length(22), Constraint::Min(28)])
+        .split(Rect::new(
+            inner.x + 1,
+            inner.y + 1,
+            inner.width.saturating_sub(2),
+            inner.height.saturating_sub(2),
+        ));
 
     let left = chunks[0];
     let right = chunks[1];
 
-    // Left sidebar: provider list with status dots
-    let sidebar_block = Block::default()
-        .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(BORDER_SUBTLE));
-    let sb_inner = sidebar_block.inner(left);
-    frame.render_widget(sidebar_block, left);
-
+    // Left list: just dot + name (no noisy subtitles)
     let mut sb_lines = Vec::new();
-    sb_lines.push(Line::from(Span::styled(
-        "PROVIDERS",
-        Style::default()
-            .fg(TEXT_DIM)
-            .add_modifier(Modifier::BOLD),
-    )));
-    sb_lines.push(Line::from(""));
-
     for (idx, preset) in PROVIDER_PRESETS.iter().enumerate() {
         let selected = idx == app.provider_modal.selected_idx;
         let is_active = app.config.active_provider == preset.id;
@@ -82,39 +75,27 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             ("○", TEXT_DIM)
         };
-
-        let bg = if selected {
-            SURFACE_ELEVATED
-        } else {
-            SURFACE_MODAL
-        };
-        let marker = if selected && app.provider_modal.focus_sidebar {
-            "▸"
-        } else {
-            " "
-        };
-        let active_star = if is_active { " ★" } else { "" };
+        let bg = if selected { SURFACE_ELEVATED } else { SURFACE_MODAL };
+        let marker = if is_active { " *" } else { "" };
 
         sb_lines.push(Line::from(vec![
-            Span::styled(marker, Style::default().fg(ACCENT_BRIGHT).bg(bg)),
+            Span::styled(
+                if selected { " > " } else { "   " },
+                Style::default().fg(ACCENT_BLUE).bg(bg),
+            ),
             Span::styled(format!("{dot} "), Style::default().fg(dot_color).bg(bg)),
             Span::styled(
-                format!("{}{}", preset.display_name, active_star),
+                format!("{}{marker}", preset.short_name),
                 Style::default()
-                    .fg(if selected { ACCENT_BRIGHT } else { TEXT_PRIMARY })
+                    .fg(if selected { ACCENT_BRIGHT } else { TEXT_MUTED })
                     .bg(bg)
                     .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
             ),
         ]));
-        sb_lines.push(Line::from(Span::styled(
-            format!("   {}", src.badge()),
-            Style::default().fg(TEXT_DIM).bg(bg),
-        )));
     }
+    frame.render_widget(Paragraph::new(sb_lines), left);
 
-    frame.render_widget(Paragraph::new(sb_lines), sb_inner);
-
-    // Right panel: selected provider configuration form
+    // Right panel: flat underlined form rows
     let pm = &app.provider_modal;
     let preset = pm.current_preset();
     let form = Rect::new(
@@ -123,23 +104,24 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
         right.width.saturating_sub(3),
         right.height,
     );
-
+    let label_w = 10usize;
+    let value_w = (form.width as usize).saturating_sub(label_w + 2);
     let mut y = form.y;
 
-    // Header row with provider name + test badge
-    let test_badge = match &pm.test_state {
+    // Header: provider name + compact live test status
+    let status_badge = match &pm.test_state {
         ProviderTestState::Idle => Span::raw(""),
         ProviderTestState::Testing => Span::styled(
-            format!("  {} testing…", app.anim.spinner_char()),
+            format!("  {} testing", app.anim.spinner_char()),
             Style::default().fg(ACCENT_BRIGHT),
         ),
         ProviderTestState::Ok(d) => Span::styled(
-            format!("  ● {}ms OK", d.as_millis()),
-            Style::default().fg(STATUS_OK).add_modifier(Modifier::BOLD),
+            format!("  ● {}ms", d.as_millis()),
+            Style::default().fg(STATUS_OK),
         ),
         ProviderTestState::Failed => Span::styled(
             "  ● failed",
-            Style::default().fg(STATUS_ERR).add_modifier(Modifier::BOLD),
+            Style::default().fg(STATUS_ERR),
         ),
     };
     frame.render_widget(
@@ -151,24 +133,16 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  ({})", preset.docs_url),
+                format!("  {}", preset.env_var),
                 Style::default().fg(TEXT_DIM),
             ),
-            test_badge,
+            status_badge,
         ])),
-        Rect::new(form.x, y, form.width, 1),
-    );
-    y += 1;
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("Env fallback: {}  ·  Key source: {}", preset.env_var, pm.key_source.badge()),
-            Style::default().fg(TEXT_MUTED),
-        )),
         Rect::new(form.x, y, form.width, 1),
     );
     y += 2;
 
-    // Field 1: API Key
+    // Row 1: API Key
     let key_focused = !pm.focus_sidebar && pm.field == ProviderField::ApiKey;
     let key_display = if !pm.api_key_input.is_empty() {
         if pm.reveal_key {
@@ -180,63 +154,60 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
         if pm.reveal_key {
             existing
         } else {
-            format!("{}  (stored — type to replace)", mask_key(&existing))
+            format!("{} ({})", mask_key(&existing), pm.key_source.badge())
         }
     } else {
-        format!("Enter key ({})", preset.key_hint)
+        preset.key_hint.to_string()
     };
-    let key_is_placeholder = pm.api_key_input.is_empty() && !pm.key_source.is_set();
-    y = render_input_box(
+    let key_placeholder = pm.api_key_input.is_empty() && !pm.key_source.is_set();
+    y = render_flat_row(
         frame,
         form.x,
         y,
         form.width,
-        "API Key (Ctrl+R reveal · Ctrl+D remove)",
-        &truncate_end(&key_display, form.width.saturating_sub(4) as usize),
+        "API Key",
+        &truncate_end(&key_display, value_w),
+        label_w,
         key_focused,
-        key_is_placeholder,
+        key_placeholder,
     );
 
-    // Field 2: Base URL
+    // Row 2: Base URL
     let url_focused = !pm.focus_sidebar && pm.field == ProviderField::BaseUrl;
-    y = render_input_box(
+    y = render_flat_row(
         frame,
         form.x,
         y,
         form.width,
         "Base URL",
-        &truncate_end(&pm.base_url_input, form.width.saturating_sub(4) as usize),
+        &truncate_end(&pm.base_url_input, value_w),
+        label_w,
         url_focused,
         false,
     );
 
-    // Field 3: Default Model
+    // Row 3: Model
     let model_focused = !pm.focus_sidebar && pm.field == ProviderField::Model;
-    let model_label = if pm.fetching_models {
-        "Default Model (fetching /models…)"
-    } else {
-        "Default Model (Ctrl+F fetch live list)"
-    };
-    y = render_input_box(
+    let model_label = if pm.fetching_models { "Model *" } else { "Model" };
+    y = render_flat_row(
         frame,
         form.x,
         y,
         form.width,
         model_label,
-        &truncate_end(&pm.model_input, form.width.saturating_sub(4) as usize),
+        &truncate_end(&pm.model_input, value_w),
+        label_w,
         model_focused,
         false,
     );
 
-    // Optional fetched model picker list
-    let bottom_reserve = 3u16;
+    // Optional live model picker list
+    let bottom_reserve = 2u16;
     if pm.model_picker_open && y + bottom_reserve < form.y + form.height {
         let avail_h = (form.y + form.height).saturating_sub(y + bottom_reserve) as usize;
         let models = pm.available_models();
         let vis = avail_h.min(models.len()).min(5);
-        let start = pm
-            .model_picker_idx
-            .saturating_sub(vis.saturating_sub(1));
+        let start = pm.model_picker_idx.saturating_sub(vis.saturating_sub(1));
         for (i, m) in models.iter().skip(start).take(vis).enumerate() {
             let abs = start + i;
             let sel = abs == pm.model_picker_idx;
@@ -246,84 +217,88 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(ACCENT_BLUE),
                 ),
                 Span::styled(
-                    truncate_end(m, form.width.saturating_sub(4) as usize),
+                    truncate_end(m, form.width.saturating_sub(3) as usize),
                     Style::default()
                         .fg(if sel { ACCENT_BRIGHT } else { TEXT_MUTED })
                         .add_modifier(if sel { Modifier::BOLD } else { Modifier::empty() }),
                 ),
             ]);
-            frame.render_widget(Paragraph::new(line), Rect::new(form.x, y, form.width, 1));
+            frame.render_widget(Paragraph::new(line), Rect::new(form.x + label_w as u16, y, form.width.saturating_sub(label_w as u16), 1));
             y += 1;
         }
     }
 
-    // Status message line
+    // Quiet single status message when present
     let status_y = form.y + form.height.saturating_sub(2);
     if let Some((ref msg, ok)) = pm.status_line {
-        let color = if ok { STATUS_OK } else { STATUS_WARN };
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_end(msg, form.width as usize),
-                Style::default().fg(color),
+                Style::default().fg(if ok { STATUS_OK } else { STATUS_WARN }),
             )),
             Rect::new(form.x, status_y, form.width, 1),
         );
     }
 
-    // Footer keycaps
-    let foot_y = form.y + form.height.saturating_sub(1);
+    // Single calm footer spanning the full inner bottom
+    let foot_y = inner.y + inner.height.saturating_sub(1);
     let footer = Line::from(vec![
-        Span::styled("Tab", Style::default().fg(ACCENT_BLUE)),
-        Span::styled(" field  ", Style::default().fg(TEXT_DIM)),
+        Span::styled("  Tab", Style::default().fg(ACCENT_BLUE)),
+        Span::styled(" field ", Style::default().fg(TEXT_DIM)),
         Span::styled("←/→", Style::default().fg(ACCENT_BLUE)),
-        Span::styled(" provider  ", Style::default().fg(TEXT_DIM)),
-        Span::styled("Ctrl+T", Style::default().fg(ACCENT_BLUE)),
-        Span::styled(" test  ", Style::default().fg(TEXT_DIM)),
-        Span::styled("Ctrl+F", Style::default().fg(ACCENT_BLUE)),
-        Span::styled(" models  ", Style::default().fg(TEXT_DIM)),
+        Span::styled(" prov ", Style::default().fg(TEXT_DIM)),
+        Span::styled("^T", Style::default().fg(ACCENT_BLUE)),
+        Span::styled(" test ", Style::default().fg(TEXT_DIM)),
+        Span::styled("^F", Style::default().fg(ACCENT_BLUE)),
+        Span::styled(" models ", Style::default().fg(TEXT_DIM)),
+        Span::styled("^R", Style::default().fg(ACCENT_BLUE)),
+        Span::styled(" reveal ", Style::default().fg(TEXT_DIM)),
+        Span::styled("^D", Style::default().fg(ACCENT_BLUE)),
+        Span::styled(" clear ", Style::default().fg(TEXT_DIM)),
         Span::styled("Enter", Style::default().fg(STATUS_OK)),
-        Span::styled(" save  ", Style::default().fg(TEXT_DIM)),
+        Span::styled(" save ", Style::default().fg(TEXT_DIM)),
         Span::styled("Esc", Style::default().fg(ACCENT_BLUE)),
         Span::styled(" close", Style::default().fg(TEXT_DIM)),
     ]);
-    frame.render_widget(Paragraph::new(footer), Rect::new(form.x, foot_y, form.width, 1));
+    frame.render_widget(Paragraph::new(footer), Rect::new(inner.x, foot_y, inner.width, 1));
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_input_box(
+fn render_flat_row(
     frame: &mut Frame,
     x: u16,
     y: u16,
     width: u16,
     label: &str,
     value: &str,
+    label_w: usize,
     focused: bool,
     is_placeholder: bool,
 ) -> u16 {
-    let border_color = if focused { ACCENT_BRIGHT } else { BORDER_SUBTLE };
-    let label_color = if focused { ACCENT_BRIGHT } else { TEXT_MUTED };
+    let label_color = if focused { ACCENT_BLUE } else { TEXT_MUTED };
     let text_color = if is_placeholder { TEXT_DIM } else { TEXT_PRIMARY };
     let cursor = if focused { "▌" } else { "" };
 
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" {label} "),
-            Style::default().fg(label_color),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(if focused { SURFACE_ELEVATED } else { SURFACE_MODAL }));
+    let line = Line::from(vec![
+        Span::styled(
+            format!("{label:<label_w$}"),
+            Style::default()
+                .fg(label_color)
+                .add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() }),
+        ),
+        Span::styled(value.to_string(), Style::default().fg(text_color)),
+        Span::styled(cursor, Style::default().fg(ACCENT_BRIGHT)),
+    ]);
+    frame.render_widget(Paragraph::new(line), Rect::new(x, y, width, 1));
 
-    let area = Rect::new(x, y, width, 3);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let rule_w = (width as usize).saturating_sub(label_w);
+    let rule_color = if focused { ACCENT_PRIMARY } else { BORDER_SUBTLE };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(value.to_string(), Style::default().fg(text_color)),
-            Span::styled(cursor, Style::default().fg(ACCENT_BRIGHT)),
-        ])),
-        inner,
+        Paragraph::new(Span::styled(
+            "─".repeat(rule_w),
+            Style::default().fg(rule_color),
+        )),
+        Rect::new(x + label_w as u16, y + 1, rule_w as u16, 1),
     );
     y + 3
 }

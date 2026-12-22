@@ -1250,11 +1250,11 @@ mod tests {
         term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
 
         let text = buffer_text(&term);
-        assert!(text.contains("Providers & API Keys"));
+        assert!(text.contains("Providers"));
         assert!(text.contains("NVIDIA NIM"));
         assert!(text.contains("NVIDIA_API_KEY"));
         assert!(text.contains("OpenRouter"));
-        assert!(text.contains("Anthropic Claude"));
+        assert!(text.contains("Anthropic"));
     }
 
     #[test]
