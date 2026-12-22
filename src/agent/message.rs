@@ -230,5 +230,6 @@ pub fn estimate_context_tokens(messages: &[ChatMessage]) -> u64 {
 }
 
 pub fn current_timestamp() -> String {
-    chrono::Local::now().format("%H:%M:%S").to_string()
+    let raw = chrono::Local::now().format("%I:%M %p").to_string();
+    raw.strip_prefix('0').unwrap_or(&raw).to_string()
 }

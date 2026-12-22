@@ -62,6 +62,7 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> bool {
             "--verbosity" => {
                 if let Some(v) = args.next() {
                     cfg.verbosity = match v.to_lowercase().as_str() {
+                        "med" | "medium" => Verbosity::Medium,
                         "low" | "compact" => Verbosity::Low,
                         _ => Verbosity::High,
                     };
@@ -103,7 +104,7 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> bool {
                        --cwd <DIR>            Workspace directory (default: current dir)\n\
                        --provider <ID>        Active provider (nvidia_nim, openrouter, openai, gemini, groq, anthropic, custom)\n\
                        --model <MODEL>        Override active model\n\
-                       --verbosity <high|low> Tool call verbosity (high=detailed, low=compact)\n\
+                       --verbosity <high|medium|low> Tool call verbosity\n\
                        --mode <ask|auto|turbo|plan> Permission mode\n\
                        --import <FILE>        Import a Hydra mobile config JSON file\n\
                        -c, --continue         Resume the most recent saved session\n\

@@ -44,7 +44,7 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
     SettingItem {
         id: SettingId::Verbosity,
         label: "Tool Call Verbosity",
-        description: "'high': show every tool call line with colored dot & args (img4). 'low': roll up multiple tool calls into a compact summary (img5).",
+        description: "'high': one line per call. 'medium': consolidated verbs (2 Read, 1 Edited). 'low': all calls on one line.",
     },
     SettingItem {
         id: SettingId::ThinkingBlocks,

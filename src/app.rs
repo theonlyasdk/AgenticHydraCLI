@@ -1447,6 +1447,7 @@ impl App {
             "/verbosity" | "/v" => {
                 self.config.verbosity = match arg.to_lowercase().as_str() {
                     "high" | "verbose" | "full" => Verbosity::High,
+                    "med" | "medium" | "summary" => Verbosity::Medium,
                     "low" | "compact" | "quiet" => Verbosity::Low,
                     _ => self.config.verbosity.toggle(),
                 };

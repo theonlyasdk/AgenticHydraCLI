@@ -140,11 +140,11 @@ fn render_item(
     let mut out = Vec::new();
 
     match &item.kind {
-        // User prompt styled 1:1 like img5 with optional HH:MM:SS timestamp & highlighted [Image N] / @file
+        // User prompt styled 1:1 like img5 (clean, no raw timestamp prefix in chat)
         TranscriptKind::UserPrompt {
             text,
-            timestamp,
             attached_summary,
+            ..
         } => {
             if !is_first {
                 let div_len = (w / 2).max(16).min(w.saturating_sub(2));
@@ -156,16 +156,11 @@ fn render_item(
             }
             if let Some(ref summary) = attached_summary {
                 out.push(Line::from(Span::styled(
-                    format!("  📎 {summary}"),
+                    format!("  {summary}"),
                     Style::default().fg(TEXT_DIM),
                 )));
             }
-            let ts_prefix = if show_timestamps && !timestamp.is_empty() {
-                format!("[{timestamp}] ")
-            } else {
-                String::new()
-            };
-            let usable = w.saturating_sub(3 + ts_prefix.len()).max(10);
+            let usable = w.saturating_sub(3).max(10);
             for (i, line) in wrap_text(text, usable).into_iter().enumerate() {
                 let mut spans = Vec::new();
                 if i == 0 {
@@ -173,14 +168,8 @@ fn render_item(
                         "> ",
                         Style::default().fg(ACCENT_BLUE).add_modifier(Modifier::BOLD),
                     ));
-                    if !ts_prefix.is_empty() {
-                        spans.push(Span::styled(
-                            ts_prefix.clone(),
-                            Style::default().fg(TEXT_DIM),
-                        ));
-                    }
                 } else {
-                    spans.push(Span::raw(" ".repeat(2 + ts_prefix.len())));
+                    spans.push(Span::raw("  "));
                 }
                 spans.extend(highlight_prompt_tokens(&line, ACCENT_BLUE));
                 out.push(Line::from(spans));
@@ -251,43 +240,27 @@ fn render_item(
             if calls.is_empty() {
                 return out;
             }
-            match verbosity {
-                Verbosity::High => {
-                    let count = calls.len();
-                    for (idx, call) in calls.iter().enumerate() {
-                        let is_last = idx + 1 == count;
-                        let hint = if is_last && !*expanded {
-                            " (ctrl+o to expand)"
-                        } else if is_last && *expanded {
-                            " (ctrl+o to collapse)"
-                        } else {
-                            ""
-                        };
-                        out.push(render_tool_line(call, w, hint, pulse_phase, pulse_dot));
-                        if *expanded {
-                            out.extend(render_tool_detail(call, w));
+            if *expanded {
+                let count = calls.len();
+                for (idx, call) in calls.iter().enumerate() {
+                    let hint = if idx + 1 == count { " (ctrl+o to collapse)" } else { "" };
+                    out.push(render_tool_line(call, w, hint, pulse_phase, pulse_dot));
+                    out.extend(render_tool_detail(call, w));
+                }
+            } else {
+                match verbosity {
+                    Verbosity::High => {
+                        let count = calls.len();
+                        for (idx, call) in calls.iter().enumerate() {
+                            let hint = if idx + 1 == count { " (ctrl+o to expand)" } else { "" };
+                            out.push(render_tool_line(call, w, hint, pulse_phase, pulse_dot));
                         }
                     }
-                }
-                Verbosity::Low => {
-                    if calls.len() == 1 || *expanded {
-                        for (idx, call) in calls.iter().enumerate() {
-                            let hint = if idx + 1 == calls.len() {
-                                if *expanded {
-                                    " (ctrl+o to collapse)"
-                                } else {
-                                    " (ctrl+o to expand)"
-                                }
-                            } else {
-                                ""
-                            };
-                            out.push(render_tool_line(call, w, hint, pulse_phase, pulse_dot));
-                            if *expanded {
-                                out.extend(render_tool_detail(call, w));
-                            }
-                        }
-                    } else {
-                        out.push(render_compact_summary(calls, w, pulse_phase, pulse_dot));
+                    Verbosity::Medium => {
+                        out.push(render_medium_summary(calls, w, pulse_phase, pulse_dot));
+                    }
+                    Verbosity::Low => {
+                        out.push(render_low_single_line(calls, w, pulse_phase, pulse_dot));
                     }
                 }
             }
@@ -418,7 +391,21 @@ fn render_tool_line(
     Line::from(spans)
 }
 
-fn render_compact_summary(
+fn tool_past_label(name: &str) -> &str {
+    match name {
+        "Read" => "Read",
+        "Edit" => "Edited",
+        "Create" => "Created",
+        "Bash" => "Ran",
+        "Grep" => "Searched",
+        "Glob" => "Found",
+        "ListDir" => "Listed",
+        other => other,
+    }
+}
+
+/// Medium verbosity: consolidated human-readable verbs e.g. `● 2 Read, 1 Edited (ctrl+o to expand)`.
+fn render_medium_summary(
     calls: &[ToolCallEntry],
     max_cols: usize,
     pulse_phase: f32,
@@ -439,32 +426,82 @@ fn render_compact_summary(
 
     let mut counts: Vec<(String, usize)> = Vec::new();
     for c in calls {
-        if let Some(entry) = counts.iter_mut().find(|(n, _)| n == &c.tool_name) {
+        let label = tool_past_label(&c.tool_name).to_string();
+        if let Some(entry) = counts.iter_mut().find(|(n, _)| n == &label) {
             entry.1 += 1;
         } else {
-            counts.push((c.tool_name.clone(), 1));
+            counts.push((label, 1));
         }
     }
     let breakdown = counts
         .into_iter()
-        .map(|(n, cnt)| if cnt == 1 { n } else { format!("{n}({cnt})") })
+        .map(|(label, cnt)| format!("{cnt} {label}"))
         .collect::<Vec<_>>()
         .join(", ");
 
     let hint = " (ctrl+o to expand)";
-    let body = truncate_end(&breakdown, max_cols.saturating_sub(hint.len() + 18));
+    let body = truncate_end(&breakdown, max_cols.saturating_sub(hint.len() + 4));
 
     Line::from(vec![
         Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
         Span::styled(
-            format!("{} tool calls", calls.len()),
+            body,
             Style::default()
                 .fg(TOOL_NAME)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" ({body})"), Style::default().fg(TEXT_MUTED)),
         Span::styled(hint, Style::default().fg(TEXT_DIM)),
     ])
+}
+
+/// Low verbosity: shows ALL tool calls inline on a single compact line.
+fn render_low_single_line(
+    calls: &[ToolCallEntry],
+    max_cols: usize,
+    pulse_phase: f32,
+    pulse_dot: &str,
+) -> Line<'static> {
+    let hint = " (ctrl+o to expand)";
+    let budget = max_cols.saturating_sub(hint.len());
+    let mut used = 0usize;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut shown = 0usize;
+
+    for call in calls {
+        let (dot, dot_color) = match call.status {
+            ToolStatus::Running => (pulse_dot, pulse_cyan(pulse_phase)),
+            ToolStatus::Success => ("●", STATUS_OK),
+            ToolStatus::Error | ToolStatus::Denied => ("●", STATUS_ERR),
+        };
+        let sep = if shown > 0 { "  " } else { "" };
+        let short_arg = truncate_end(&call.args_preview, 18);
+        let chunk_len = sep.len() + 2 + call.tool_name.len() + 2 + short_arg.len();
+        if shown > 0 && used + chunk_len > budget.saturating_sub(6) {
+            break;
+        }
+        if !sep.is_empty() {
+            spans.push(Span::raw(sep));
+        }
+        spans.push(Span::styled(format!("{dot} "), Style::default().fg(dot_color)));
+        spans.push(Span::styled(
+            call.tool_name.clone(),
+            Style::default()
+                .fg(TOOL_NAME)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!("({short_arg})"), Style::default().fg(TEXT_MUTED)));
+        used += chunk_len;
+        shown += 1;
+    }
+
+    if shown < calls.len() {
+        spans.push(Span::styled(
+            format!(" +{}", calls.len() - shown),
+            Style::default().fg(TEXT_DIM),
+        ));
+    }
+    spans.push(Span::styled(hint, Style::default().fg(TEXT_DIM)));
+    Line::from(spans)
 }
 
 fn render_tool_detail(call: &ToolCallEntry, max_cols: usize) -> Vec<Line<'static>> {

@@ -1139,7 +1139,7 @@ mod tests {
         app.view = ViewMode::Chat;
         app.push_item(TranscriptKind::UserPrompt {
             text: "inspect repo".into(),
-            timestamp: "00:53:05".into(),
+            timestamp: "1:02 AM".into(),
             attached_summary: None,
         });
         app.push_item(TranscriptKind::ToolGroup {
@@ -1157,14 +1157,25 @@ mod tests {
                 },
                 ToolCallEntry {
                     call_id: "2".into(),
-                    tool_name: "Bash".into(),
-                    args_preview: "cargo check".into(),
+                    tool_name: "Read".into(),
+                    args_preview: "src/app.rs".into(),
+                    args_raw: "{}".into(),
+                    status: ToolStatus::Success,
+                    output: "struct App".into(),
+                    diff: None,
+                    started_at: Instant::now(),
+                    elapsed: Some(Duration::from_millis(120)),
+                },
+                ToolCallEntry {
+                    call_id: "3".into(),
+                    tool_name: "Edit".into(),
+                    args_preview: "src/main.rs".into(),
                     args_raw: "{}".into(),
                     status: ToolStatus::Success,
                     output: "ok".into(),
                     diff: None,
                     started_at: Instant::now(),
-                    elapsed: Some(Duration::from_millis(500)),
+                    elapsed: Some(Duration::from_millis(200)),
                 },
             ],
             expanded: false,
@@ -1177,31 +1188,38 @@ mod tests {
             },
             elapsed: Some(Duration::from_millis(1800)),
             tok_per_sec: Some(64.2),
-            timestamp: "00:53:07".into(),
+            timestamp: "1:02 AM".into(),
         });
         app.push_item(TranscriptKind::SlashEcho {
             command: "/config".into(),
             note: "Exited /config command".into(),
         });
 
-        let backend = TestBackend::new(100, 30);
+        let backend = TestBackend::new(110, 30);
         let mut term = Terminal::new(backend).unwrap();
         let mut cache = TranscriptCache::default();
 
-        // High verbosity (img4): shows individual tool lines
+        // High verbosity: individual tool lines, NO timestamp in user prompt
         app.config.verbosity = Verbosity::High;
         term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
         let high = buffer_text(&term);
         assert!(high.contains("Read(src/main.rs)"));
-        assert!(high.contains("Bash(cargo check)"));
-        assert!(high.contains("ctrl+o to expand"));
+        assert!(high.contains("Edit(src/main.rs)"));
+        assert!(!high.contains("[1:02 AM] inspect repo"));
 
-        // Low verbosity (img5): rolls up into compact summary + usage line + slash echo
+        // Medium verbosity: consolidated human-readable verbs ("2 Read, 1 Edited")
+        app.config.verbosity = Verbosity::Medium;
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let med = buffer_text(&term);
+        assert!(med.contains("2 Read, 1 Edited"));
+
+        // Low verbosity: all tool calls inline on one single line + human-readable timestamp
         app.config.verbosity = Verbosity::Low;
         term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
         let low = buffer_text(&term);
-        assert!(low.contains("2 tool calls"));
-        assert!(low.contains("12.4k in | 688 out | 469 thinking | 64.2 tok/s | 2s | 00:53:07"));
+        assert!(low.contains("Read(src/main.rs)"));
+        assert!(low.contains("Edit(src/main.rs)"));
+        assert!(low.contains("12.4k in | 688 out | 469 thinking | 64.2 tok/s | 2s | 1:02 AM"));
         assert!(low.contains("Exited /config command"));
     }
 

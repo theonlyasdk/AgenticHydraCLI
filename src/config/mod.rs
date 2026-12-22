@@ -18,13 +18,15 @@ use crate::config::providers::default_provider_id;
 pub enum Verbosity {
     #[default]
     High,
+    Medium,
     Low,
 }
 
 impl Verbosity {
     pub fn toggle(self) -> Self {
         match self {
-            Self::High => Self::Low,
+            Self::High => Self::Medium,
+            Self::Medium => Self::Low,
             Self::Low => Self::High,
         }
     }
@@ -32,6 +34,7 @@ impl Verbosity {
     pub fn label(self) -> &'static str {
         match self {
             Self::High => "high",
+            Self::Medium => "medium",
             Self::Low => "low",
         }
     }
