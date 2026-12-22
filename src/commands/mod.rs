@@ -30,7 +30,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/verbosity",
-        description: "Toggle high (detailed) and low (compact) tool calls",
+        description: "Cycle high, medium, and low tool call verbosity",
         aliases: &["/v"],
     },
     SlashCommand {
@@ -142,6 +142,21 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "/cd",
         description: "Switch active workspace directory (with subfolder completion)",
         aliases: &["/cwd"],
+    },
+    SlashCommand {
+        name: "/copy",
+        description: "Copy last assistant reply or code block (/copy code [n])",
+        aliases: &["/cp"],
+    },
+    SlashCommand {
+        name: "/edit",
+        description: "Load the last prompt into composer and rewind to edit",
+        aliases: &[],
+    },
+    SlashCommand {
+        name: "/trust",
+        description: "Trust this workspace for .hydra/settings.toml hooks",
+        aliases: &[],
     },
     SlashCommand {
         name: "/status",

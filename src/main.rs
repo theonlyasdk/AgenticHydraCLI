@@ -5,14 +5,37 @@ mod config;
 mod events;
 mod tui;
 
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::Result;
+use serde_json::json;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
+use crate::agent::llm::ProviderRuntime;
+use crate::agent::mcp::probe_mcp_server;
+use crate::agent::memory::load_project_memory;
+use crate::agent::message::{ChatMessage, ToolStatus, Usage};
+use crate::agent::prompt::build_system_prompt;
+use crate::agent::rate_limits::RateLimitPolicy;
+use crate::agent::{spawn_agent_turn, AgentTurnParams, MAX_AGENT_STEPS};
 use crate::app::App;
+use crate::config::project::ProjectSettings;
+use crate::config::providers::{find_preset, PROVIDER_PRESETS};
+use crate::config::secrets::resolve_key;
 use crate::config::{log_dir, AppConfig, PermissionMode, Verbosity};
+use crate::events::{AgentEvent, AppEvent, PermissionDecision};
 use crate::tui::{init_terminal, install_panic_hook, restore_terminal, run_loop};
+
+#[derive(Debug, Default)]
+struct CliOptions {
+    continue_last: bool,
+    prompt: Option<String>,
+    output_json: bool,
+    max_steps: usize,
+}
 
 fn init_tracing() {
     let dir = log_dir();
@@ -32,13 +55,31 @@ fn init_tracing() {
     }
 }
 
-fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> bool {
-    let mut continue_last = false;
+fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> CliOptions {
+    let mut opts = CliOptions {
+        max_steps: MAX_AGENT_STEPS,
+        ..Default::default()
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--continue" | "-c" => {
-                continue_last = true;
+                opts.continue_last = true;
+            }
+            "--prompt" | "-p" => {
+                if let Some(p) = args.next() {
+                    opts.prompt = Some(p);
+                }
+            }
+            "--output-format" => {
+                if let Some(fmt) = args.next() {
+                    opts.output_json = fmt.eq_ignore_ascii_case("json");
+                }
+            }
+            "--max-steps" => {
+                if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    opts.max_steps = n.clamp(1, 64);
+                }
             }
             "--cwd" => {
                 if let Some(p) = args.next() {
@@ -101,15 +142,18 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> bool {
                     "AgenticHydraCLI (hydra) v{}\n\n\
                      Usage: hydra [OPTIONS]\n\n\
                      Options:\n\
-                       --cwd <DIR>            Workspace directory (default: current dir)\n\
-                       --provider <ID>        Active provider (nvidia_nim, openrouter, openai, gemini, groq, anthropic, custom)\n\
-                       --model <MODEL>        Override active model\n\
-                       --verbosity <high|medium|low> Tool call verbosity\n\
-                       --mode <ask|auto|turbo|plan> Permission mode\n\
-                       --import <FILE>        Import a Hydra mobile config JSON file\n\
-                       -c, --continue         Resume the most recent saved session\n\
-                       -h, --help             Print this help\n\
-                       -V, --version          Print version\n",
+                       -p, --prompt <TEXT>            Run a single non-interactive prompt and exit\n\
+                       --output-format <text|json>    Headless output format (default: text)\n\
+                       --max-steps <N>                Max agent steps per turn (default: {MAX_AGENT_STEPS})\n\
+                       --cwd <DIR>                    Workspace directory (default: current dir)\n\
+                       --provider <ID>                Active provider (nvidia_nim, openrouter, openai, gemini, groq, anthropic, custom)\n\
+                       --model <MODEL>                Override active model\n\
+                       --verbosity <high|medium|low>  Tool call verbosity\n\
+                       --mode <ask|auto|turbo|plan>   Permission mode\n\
+                       --import <FILE>                Import a Hydra mobile config JSON file\n\
+                       -c, --continue                 Resume the most recent saved session\n\
+                       -h, --help                     Print this help\n\
+                       -V, --version                  Print version\n",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -121,7 +165,194 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> bool {
             _ => {}
         }
     }
-    continue_last
+    opts
+}
+
+async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOptions) -> i32 {
+    let mut full_prompt = prompt;
+    if !std::io::stdin().is_terminal() {
+        let mut piped = String::new();
+        if std::io::stdin().read_to_string(&mut piped).is_ok() && !piped.trim().is_empty() {
+            const MAX_STDIN_BYTES: usize = 128 * 1024;
+            let body = if piped.len() > MAX_STDIN_BYTES {
+                &piped[..piped.floor_char_boundary(MAX_STDIN_BYTES)]
+            } else {
+                piped.as_str()
+            };
+            full_prompt.push_str("\n\n--- Stdin ---\n");
+            full_prompt.push_str(body);
+        }
+    }
+
+    let preset = find_preset(&cfg.active_provider).unwrap_or(&PROVIDER_PRESETS[0]);
+    let (api_key, _) = resolve_key(&cfg, preset.id);
+    if preset.requires_key && api_key.is_none() {
+        let msg = format!(
+            "Missing API key for {}. Set {} or run `hydra` and open /providers.",
+            preset.display_name, preset.env_var
+        );
+        if opts.output_json {
+            println!("{}", json!({ "ok": false, "error": msg }));
+        } else {
+            eprintln!("error: {msg}");
+        }
+        return 1;
+    }
+
+    let model = cfg.effective_model(preset.id);
+    let memory = load_project_memory(&cwd);
+    let project_settings = ProjectSettings::load(&cwd);
+    let project_trusted = cfg.is_project_trusted(&cwd);
+
+    // Probe configured MCP servers once so headless mode can call MCP tools too.
+    let mut mcp_tools = Vec::new();
+    for s in &cfg.mcp_servers {
+        let status = probe_mcp_server(s.clone()).await;
+        if status.connected {
+            mcp_tools.extend(status.tools);
+        }
+    }
+
+    let sys = build_system_prompt(&cwd, cfg.permission_mode, &model, memory.as_ref());
+    let history = vec![ChatMessage::system(sys), ChatMessage::user(full_prompt)];
+
+    let runtime = ProviderRuntime {
+        provider_id: preset.id.to_string(),
+        api_style: preset.api_style,
+        base_url: cfg.effective_base_url(preset.id),
+        api_key,
+        model: model.clone(),
+        max_output_tokens: cfg.max_output_tokens,
+        thinking_enabled: cfg.thinking_enabled,
+        rate_limit: RateLimitPolicy::for_provider(
+            preset.id,
+            cfg.prevent_rate_limits,
+            cfg.resume_on_rate_limit,
+            cfg.requests_per_minute,
+        ),
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let started = Instant::now();
+
+    spawn_agent_turn(
+        AgentTurnParams {
+            _turn_id: 1,
+            runtime,
+            fast_model: cfg.fast_model.clone(),
+            cwd: cwd.clone(),
+            mode: cfg.permission_mode,
+            history,
+            session_allowed_tools: Default::default(),
+            cancel: cancel.clone(),
+            mcp_servers: cfg.mcp_servers.clone(),
+            mcp_tools,
+            hooks: cfg.hooks.clone(),
+            project_settings,
+            project_trusted,
+            scrub_secrets: cfg.scrub_secrets,
+            auto_compact: cfg.auto_compact,
+            auto_compact_threshold: cfg.auto_compact_threshold,
+            context_window: cfg.context_window,
+            max_steps: opts.max_steps,
+        },
+        tx,
+    );
+
+    let mut collected_text = String::new();
+    let mut tool_calls_log: Vec<serde_json::Value> = Vec::new();
+    let mut total_usage = Usage::default();
+    let mut exit_code = 0;
+    let mut err_msg: Option<String> = None;
+
+    let ctrl_c_cancel = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_cancel.cancel();
+        }
+    });
+
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AppEvent::Agent(AgentEvent::TextDelta { text }) => {
+                if !opts.output_json {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                collected_text.push_str(&text);
+            }
+            AppEvent::Agent(AgentEvent::ToolStarted {
+                tool_name,
+                args_preview,
+                ..
+            }) => {
+                if !opts.output_json {
+                    eprintln!("[tool] {tool_name}({args_preview})");
+                }
+                tool_calls_log.push(json!({ "tool": tool_name, "args": args_preview }));
+            }
+            AppEvent::Agent(AgentEvent::ToolFinished { status, .. }) => {
+                if !opts.output_json && !matches!(status, ToolStatus::Success) {
+                    eprintln!("[tool] status={status:?}");
+                }
+            }
+            AppEvent::Agent(AgentEvent::PermissionNeeded(req)) => {
+                // In headless mode, deny mutating prompts unless --mode auto/turbo was passed.
+                let _ = req.respond_to.send(PermissionDecision::Deny);
+                if !opts.output_json {
+                    eprintln!(
+                        "[permission] denied {} (pass --mode auto or --mode turbo in headless mode)",
+                        req.tool_name
+                    );
+                }
+            }
+            AppEvent::Agent(AgentEvent::UsageUpdate { usage }) => {
+                total_usage.add_assign(usage);
+            }
+            AppEvent::Agent(AgentEvent::RateLimitWait { wait_ms }) => {
+                eprintln!("[rate-limit] waiting {:.1}s before resuming…", wait_ms as f64 / 1000.0);
+            }
+            AppEvent::Agent(AgentEvent::TurnFinished { cancelled, .. }) => {
+                if cancelled {
+                    exit_code = 130;
+                }
+                break;
+            }
+            AppEvent::Agent(AgentEvent::TurnError { message, .. }) => {
+                err_msg = Some(message);
+                exit_code = 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if opts.output_json {
+        let payload = json!({
+            "ok": exit_code == 0,
+            "model": model,
+            "text": collected_text,
+            "tool_calls": tool_calls_log,
+            "usage": {
+                "input_tokens": total_usage.input_tokens,
+                "output_tokens": total_usage.output_tokens,
+                "thinking_tokens": total_usage.thinking_tokens,
+            },
+            "elapsed_ms": started.elapsed().as_millis(),
+            "error": err_msg,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        if !collected_text.is_empty() && !collected_text.ends_with('\n') {
+            println!();
+        }
+        if let Some(e) = err_msg {
+            eprintln!("error: {e}");
+        }
+    }
+
+    exit_code
 }
 
 #[tokio::main]
@@ -129,14 +360,22 @@ async fn main() -> Result<()> {
     init_tracing();
     let mut cfg = AppConfig::load();
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let continue_last = apply_cli_overrides(&mut cfg, &mut cwd);
+    let opts = apply_cli_overrides(&mut cfg, &mut cwd);
+
+    if let Some(prompt) = opts.prompt.clone() {
+        let code = run_headless(cfg, cwd, prompt, opts).await;
+        std::process::exit(code);
+    }
 
     install_panic_hook();
     let mut terminal = init_terminal()?;
 
     let (app_tx, app_rx) = mpsc::unbounded_channel();
     let mut app = App::new(cwd, cfg, app_tx);
-    if continue_last {
+    if !app.config.mcp_servers.is_empty() {
+        app.trigger_mcp_probe();
+    }
+    if opts.continue_last {
         app.resume_latest_session();
     }
 

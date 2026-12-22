@@ -394,12 +394,15 @@ fn render_tool_line(
 fn tool_past_label(name: &str) -> &str {
     match name {
         "Read" => "Read",
-        "Edit" => "Edited",
+        "Edit" | "MultiEdit" => "Edited",
         "Create" => "Created",
         "Bash" => "Ran",
-        "Grep" => "Searched",
+        "Grep" | "WebSearch" => "Searched",
         "Glob" => "Found",
         "ListDir" => "Listed",
+        "WebFetch" => "Fetched",
+        "Delegate" => "Delegated",
+        other if other.starts_with("mcp__") => "MCP",
         other => other,
     }
 }

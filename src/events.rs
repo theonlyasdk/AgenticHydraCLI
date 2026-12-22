@@ -60,6 +60,14 @@ pub enum AgentEvent {
         wait_ms: u64,
     },
     RateLimitCleared,
+    Compacted {
+        before: u64,
+        after: u64,
+        auto: bool,
+    },
+    SecretsScrubbed {
+        count: usize,
+    },
     PermissionNeeded(PermissionRequest),
     TurnFinished {
         cancelled: bool,

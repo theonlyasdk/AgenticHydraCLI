@@ -27,10 +27,11 @@ pub fn composer_height(app: &App) -> u16 {
     } else {
         1
     };
+    let queue_rows = if app.queued_messages.is_empty() { 0 } else { 1 };
 
     let input_lines = app.composer.text.split('\n').count().clamp(1, 4) as u16;
     let ticker_rows = if app.shell_tasks.iter().any(|t| t.running) { 1 } else { 0 };
-    let base = media_rows + 1 + input_lines + 1 + ticker_rows + 1 + 1;
+    let base = media_rows + queue_rows + 1 + input_lines + 1 + ticker_rows + 1 + 1;
 
     let dropdown = if app.composer.slash_dropdown_open() {
         let count = app.composer.filtered_slash().len();
@@ -205,6 +206,27 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
                 y += 1;
             }
         }
+    }
+
+    // 0b. Queued follow-up message strip above composer
+    if !app.queued_messages.is_empty() {
+        let count = app.queued_messages.len();
+        let next_preview = app
+            .queued_messages
+            .front()
+            .map(|(t, _)| t.lines().next().unwrap_or("").trim())
+            .unwrap_or("");
+        let budget = (area.width as usize).saturating_sub(32).max(12);
+        let label = format!(
+            " ▸ {count} queued: \"{}\" ",
+            truncate_end(next_preview, budget)
+        );
+        let queue_line = Line::from(vec![
+            Span::styled(label, Style::default().fg(ACCENT_BRIGHT)),
+            Span::styled("(alt+q pop)", Style::default().fg(TEXT_DIM)),
+        ]);
+        frame.render_widget(Paragraph::new(queue_line), Rect::new(area.x, y, area.width, 1));
+        y += 1;
     }
 
     // 1. Top horizontal gradient rule (cyan -> sky -> indigo -> purple; shimmers when working!)

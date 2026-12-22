@@ -30,6 +30,9 @@ pub enum SettingId {
     RequestsPerMinute,
     VisionModel,
     FastModel,
+    AutoCompact,
+    CompactThreshold,
+    ScrubSecrets,
 }
 
 pub struct SettingItem {
@@ -112,7 +115,22 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
     SettingItem {
         id: SettingId::FastModel,
         label: "Fast Model Route",
-        description: "Lightweight model used for quick side tasks like /btw and /compact (default: same as active model).",
+        description: "Lightweight model used for quick side tasks like /btw, /commit, and Delegate subagents (default: same as active model).",
+    },
+    SettingItem {
+        id: SettingId::AutoCompact,
+        label: "Auto-Compact",
+        description: "Automatically compact older conversation turns when estimated context reaches the threshold percentage.",
+    },
+    SettingItem {
+        id: SettingId::CompactThreshold,
+        label: "Compact Threshold",
+        description: "Context window percentage that triggers automatic compaction (default: 80%).",
+    },
+    SettingItem {
+        id: SettingId::ScrubSecrets,
+        label: "Scrub Secrets",
+        description: "Redact detected API keys, bearer tokens, and private keys from tool outputs before sending to providers.",
     },
 ];
 
@@ -173,6 +191,12 @@ pub fn setting_value(app: &App, id: SettingId) -> (String, Color) {
                 .unwrap_or_else(|| "same as active".to_string()),
             if app.config.fast_model.is_some() { ACCENT_BRIGHT } else { TEXT_DIM },
         ),
+        SettingId::AutoCompact => on_off(app.config.auto_compact),
+        SettingId::CompactThreshold => (
+            format!("{}%", app.config.auto_compact_threshold),
+            ACCENT_BRIGHT,
+        ),
+        SettingId::ScrubSecrets => on_off(app.config.scrub_secrets),
     }
 }
 
@@ -258,6 +282,27 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
         }
         SettingId::ResumeOnRateLimit => {
             app.config.resume_on_rate_limit = !app.config.resume_on_rate_limit;
+        }
+        SettingId::AutoCompact => {
+            app.config.auto_compact = !app.config.auto_compact;
+        }
+        SettingId::CompactThreshold => {
+            const THRESHOLDS: &[u8] = &[60, 70, 75, 80, 85, 90];
+            let cur = THRESHOLDS
+                .iter()
+                .position(|&c| c == app.config.auto_compact_threshold)
+                .unwrap_or(3);
+            let next = if forward {
+                (cur + 1) % THRESHOLDS.len()
+            } else if cur == 0 {
+                THRESHOLDS.len() - 1
+            } else {
+                cur - 1
+            };
+            app.config.auto_compact_threshold = THRESHOLDS[next];
+        }
+        SettingId::ScrubSecrets => {
+            app.config.scrub_secrets = !app.config.scrub_secrets;
         }
         SettingId::RequestsPerMinute => {
             let cur = RPM_CHOICES

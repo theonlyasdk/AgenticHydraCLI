@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::compact::{compact_history, DEFAULT_KEEP_TAIL};
 use crate::agent::git_commit::{commit_with_message, get_staged_diff, spawn_generate_commit_message, stage_all};
 use crate::agent::llm::{build_http_client, fetch_models, test_connection, ModelInfo, ProviderRuntime};
-use crate::agent::mcp::{probe_mcp_server, McpServerStatus};
+use crate::agent::mcp::{probe_mcp_server, McpServerStatus, McpToolInfo};
 use crate::agent::memory::{generate_hydra_md, load_project_memory, ProjectMemory};
 use crate::agent::message::{
     current_timestamp, estimate_context_tokens, estimate_tokens_from_chars, ChatMessage,
@@ -20,6 +21,7 @@ use crate::agent::{spawn_agent_turn, spawn_btw_query, AgentTurnParams};
 use crate::commands::custom::{interpolate_template, load_custom_commands, CustomPromptCommand};
 use crate::commands::{filter_commands, SlashCommand};
 use crate::config::export::export_session;
+use crate::config::project::ProjectSettings;
 use crate::config::providers::{find_preset, PROVIDER_PRESETS};
 use crate::config::secrets::{delete_key, resolve_key, store_key, KeySource};
 use crate::config::sessions::{
@@ -430,6 +432,8 @@ pub struct App {
     pub custom_commands: Vec<CustomPromptCommand>,
     pub mcp_statuses: Vec<McpServerStatus>,
     pub mcp_probing: bool,
+    pub project_settings: Option<ProjectSettings>,
+    pub queued_messages: VecDeque<(String, Vec<ImageAttachment>)>,
     pub split_pane: SplitPaneMode,
     pub verify_retries: u8,
     pub turn_edited_files: bool,
@@ -486,6 +490,7 @@ impl App {
         let sessions_cache = list_sessions();
         let usage_store = UsageStore::load();
         let custom_commands = load_custom_commands(&cwd);
+        let project_settings = ProjectSettings::load(&cwd);
 
         Self {
             should_quit: false,
@@ -528,6 +533,8 @@ impl App {
             custom_commands,
             mcp_statuses: Vec::new(),
             mcp_probing: false,
+            project_settings,
+            queued_messages: VecDeque::new(),
             split_pane: SplitPaneMode::Off,
             verify_retries: 0,
             turn_edited_files: false,
@@ -1038,6 +1045,104 @@ impl App {
         self.submit_composer();
     }
 
+    pub fn pop_queued_message(&mut self) {
+        if let Some((text, imgs)) = self.queued_messages.pop_back() {
+            if self.composer.text.is_empty() {
+                self.composer.text = text;
+                self.composer.cursor = self.composer.text.len();
+            } else {
+                self.composer.text.push('\n');
+                self.composer.text.push_str(&text);
+                self.composer.cursor = self.composer.text.len();
+            }
+            self.pending_images.extend(imgs);
+            self.anim.show_toast("Popped queued message", ToastLevel::Info, Duration::from_secs(2));
+        }
+    }
+
+    pub fn copy_last_assistant(&mut self) {
+        let Some(text) = self.transcript.iter().rev().find_map(|item| match &item.kind {
+            TranscriptKind::AssistantText { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        }) else {
+            self.anim.show_toast("No assistant message to copy", ToastLevel::Warn, Duration::from_secs(2));
+            return;
+        };
+        match crate::tui::clipboard::copy_text_to_clipboard(&text) {
+            Ok(()) => {
+                let chars = text.chars().count();
+                self.anim.show_toast(
+                    format!("Copied reply ({chars} chars)"),
+                    ToastLevel::Success,
+                    Duration::from_secs(2),
+                );
+            }
+            Err(e) => {
+                self.anim.show_toast(e, ToastLevel::Error, Duration::from_secs(2));
+            }
+        }
+    }
+
+    pub fn copy_last_code_block(&mut self, idx_1based: usize) {
+        let Some(text) = self.transcript.iter().rev().find_map(|item| match &item.kind {
+            TranscriptKind::AssistantText { text, .. } if text.contains("```") => Some(text.clone()),
+            _ => None,
+        }) else {
+            self.anim.show_toast("No fenced code block found", ToastLevel::Warn, Duration::from_secs(2));
+            return;
+        };
+        let blocks = crate::tui::clipboard::extract_code_blocks(&text);
+        if blocks.is_empty() {
+            self.anim.show_toast("No fenced code block found", ToastLevel::Warn, Duration::from_secs(2));
+            return;
+        }
+        let target_idx = idx_1based.saturating_sub(1).min(blocks.len() - 1);
+        let code = &blocks[target_idx];
+        match crate::tui::clipboard::copy_text_to_clipboard(code) {
+            Ok(()) => {
+                let lines = code.lines().count();
+                self.anim.show_toast(
+                    format!("Copied code block #{}/{} ({lines} lines)", target_idx + 1, blocks.len()),
+                    ToastLevel::Success,
+                    Duration::from_secs(2),
+                );
+            }
+            Err(e) => {
+                self.anim.show_toast(e, ToastLevel::Error, Duration::from_secs(2));
+            }
+        }
+    }
+
+    pub fn edit_last_prompt(&mut self) {
+        if self.is_working {
+            self.anim.show_toast("Cancel the running turn first (Esc)", ToastLevel::Warn, Duration::from_secs(2));
+            return;
+        }
+        let Some(last_prompt) = self.transcript.iter().rev().find_map(|item| match &item.kind {
+            TranscriptKind::UserPrompt { text, .. } => Some(text.clone()),
+            _ => None,
+        }) else {
+            self.log_slash_echo("/edit", "No previous prompt to edit.");
+            return;
+        };
+        if !self.checkpoints.is_empty() {
+            let idx = self.checkpoints.len() - 1;
+            let cp = self.checkpoints[idx].clone();
+            self.history.truncate(cp.history_len);
+            self.transcript.truncate(cp.transcript_len);
+            self.checkpoints.truncate(idx);
+            while self.snapshots.len() > cp.snapshot_len {
+                if let Some(mut snap) = self.snapshots.pop() {
+                    let _ = snap.revert();
+                }
+            }
+            self.context_tokens = estimate_context_tokens(&self.history);
+        }
+        self.composer.text = last_prompt;
+        self.composer.cursor = self.composer.text.len();
+        self.anim.show_toast("Loaded last prompt for editing", ToastLevel::Info, Duration::from_secs(2));
+    }
+
     pub fn open_palette_modal(&mut self) {
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -1191,9 +1296,12 @@ impl App {
         }
 
         if self.is_working {
+            let queued_images = std::mem::take(&mut self.pending_images);
+            let qcount = self.queued_messages.len() + 1;
+            self.queued_messages.push_back((input, queued_images));
             self.anim.show_toast(
-                "Wait for current turn or press Esc to cancel",
-                ToastLevel::Warn,
+                format!("Queued follow-up (#{qcount}) — alt+q to pop"),
+                ToastLevel::Info,
                 Duration::from_secs(2),
             );
             return;
@@ -1382,15 +1490,33 @@ impl App {
             ),
         };
 
+        let mcp_tools: Vec<McpToolInfo> = self
+            .mcp_statuses
+            .iter()
+            .flat_map(|s| s.tools.iter().cloned())
+            .collect();
+        let project_trusted = self.config.is_project_trusted(&self.cwd);
+
         spawn_agent_turn(
             AgentTurnParams {
                 _turn_id: self.current_turn_id,
                 runtime,
+                fast_model: self.config.fast_model.clone(),
                 cwd: self.cwd.clone(),
                 mode: self.config.permission_mode,
                 history: self.history.clone(),
                 session_allowed_tools: self.allowed_tools.clone(),
                 cancel,
+                mcp_servers: self.config.mcp_servers.clone(),
+                mcp_tools,
+                hooks: self.config.hooks.clone(),
+                project_settings: self.project_settings.clone(),
+                project_trusted,
+                scrub_secrets: self.config.scrub_secrets,
+                auto_compact: self.config.auto_compact,
+                auto_compact_threshold: self.config.auto_compact_threshold,
+                context_window: self.config.context_window,
+                max_steps: crate::agent::MAX_AGENT_STEPS,
             },
             self.app_tx.clone(),
         );
@@ -1689,26 +1815,45 @@ impl App {
                 self.anim.show_toast("Cleared conversation", ToastLevel::Info, Duration::from_secs(2));
             }
             "/compact" => {
-                if self.history.len() <= 4 {
+                let (compacted, before, after) = compact_history(&self.history, DEFAULT_KEEP_TAIL);
+                if after >= before {
                     self.log_slash_echo("/compact", "Nothing to compact yet.");
                 } else {
-                    let keep_tail = 4.min(self.history.len());
-                    let sys = self.history.first().cloned();
-                    let tail: Vec<ChatMessage> = self.history[self.history.len() - keep_tail..].to_vec();
-                    let mut new_hist = Vec::new();
-                    if let Some(s) = sys {
-                        new_hist.push(s);
-                    }
-                    new_hist.push(ChatMessage::user("[Earlier conversation compacted for context budget]"));
-                    new_hist.extend(tail);
-                    let before = self.context_tokens;
-                    self.history = new_hist;
-                    self.context_tokens = estimate_context_tokens(&self.history);
+                    self.history = compacted;
+                    self.context_tokens = after;
                     self.log_slash_echo(
                         "/compact",
-                        format!("Compacted context: {before} → {} est. tokens", self.context_tokens),
+                        format!("Compacted context: {before} → {after} est. tokens"),
                     );
                 }
+            }
+            "/copy" | "/cp" => {
+                let lower_arg = arg.to_lowercase();
+                if lower_arg == "code" || lower_arg.starts_with("code ") {
+                    let idx_1based: usize = lower_arg
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    self.copy_last_code_block(idx_1based);
+                } else if let Ok(idx_1based) = lower_arg.parse::<usize>() {
+                    self.copy_last_code_block(idx_1based);
+                } else {
+                    self.copy_last_assistant();
+                }
+            }
+            "/edit" => {
+                self.edit_last_prompt();
+            }
+            "/trust" => {
+                self.config.trust_project(&self.cwd);
+                let _ = self.config.save();
+                self.project_settings = ProjectSettings::load(&self.cwd);
+                self.log_slash_echo(
+                    "/trust",
+                    format!("Trusted workspace {} for .hydra/settings.toml hooks", self.cwd.display()),
+                );
+                self.anim.show_toast("Workspace trusted", ToastLevel::Success, Duration::from_secs(2));
             }
             "/cwd" | "/cd" => {
                 if arg.is_empty() {
@@ -1728,6 +1873,7 @@ impl App {
                         self.file_index = crate::tui::file_index::scan_workspace_files(&self.cwd);
                         self.project_memory = load_project_memory(&self.cwd);
                         self.custom_commands = load_custom_commands(&self.cwd);
+                        self.project_settings = ProjectSettings::load(&self.cwd);
                         let mem_note = self
                             .project_memory
                             .as_ref()
@@ -2197,6 +2343,22 @@ impl App {
             AgentEvent::RateLimitCleared => {
                 self.transcript.retain(|item| !matches!(&item.kind, TranscriptKind::Notice { text, .. } if is_rate_limit_notice(text)));
             }
+            AgentEvent::Compacted { before, after, auto } => {
+                let label = if auto { "Auto-compacted" } else { "Compacted" };
+                let msg = format!("{label} context: {before} → {after} est. tokens");
+                self.push_item(TranscriptKind::Notice {
+                    level: NoticeLevel::Info,
+                    text: msg.clone(),
+                });
+                self.anim.show_toast(msg, ToastLevel::Info, Duration::from_secs(2));
+            }
+            AgentEvent::SecretsScrubbed { count } => {
+                self.anim.show_toast(
+                    format!("Redacted {count} secret(s) before sending to LLM"),
+                    ToastLevel::Warn,
+                    Duration::from_secs(2),
+                );
+            }
             AgentEvent::PermissionNeeded(req) => {
                 self.pending_permission = Some(req);
             }
@@ -2287,6 +2449,14 @@ impl App {
                     }
                 }
                 self.streamed_chars = 0;
+                if !cancelled && !self.is_working {
+                    if let Some((q_text, q_imgs)) = self.queued_messages.pop_front() {
+                        self.pending_images = q_imgs;
+                        self.composer.text = q_text;
+                        self.composer.cursor = self.composer.text.len();
+                        self.submit_composer();
+                    }
+                }
             }
             AgentEvent::BtwDelta { text } => {
                 if let Some(ref mut btw) = self.btw {

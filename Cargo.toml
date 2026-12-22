@@ -1,6 +1,6 @@
 [package]
 name = "agentic-hydra-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Fast, animated agentic coding CLI combining Claude Code headers with AGY composer & tool call mechanics"
 license = "MIT"

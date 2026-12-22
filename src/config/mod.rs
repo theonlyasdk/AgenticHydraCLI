@@ -1,5 +1,6 @@
 pub mod export;
 pub mod import;
+pub mod project;
 pub mod providers;
 pub mod secrets;
 pub mod sessions;
@@ -138,12 +139,31 @@ pub struct AppConfig {
     /// Optional MCP stdio servers (`[[mcp_servers]]` in config.toml).
     #[serde(default)]
     pub mcp_servers: Vec<crate::agent::mcp::McpServerConfig>,
+    /// Automatically compact older conversation turns when nearing context_window.
+    #[serde(default = "default_true")]
+    pub auto_compact: bool,
+    /// Context usage percentage threshold for auto-compaction (default: 80).
+    #[serde(default = "default_compact_threshold")]
+    pub auto_compact_threshold: u8,
+    /// Redact detected API keys, tokens, and private keys from tool outputs before sending to LLMs.
+    #[serde(default = "default_true")]
+    pub scrub_secrets: bool,
+    /// Global PreToolUse / PostToolUse / on_turn_complete hooks.
+    #[serde(default)]
+    pub hooks: crate::agent::hooks::HooksConfig,
+    /// Workspace directories explicitly trusted to execute repo-local `.hydra/settings.toml` hooks.
+    #[serde(default)]
+    pub trusted_projects: Vec<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_compact_threshold() -> u8 {
+    80
 }
 
 fn default_max_tokens() -> u32 {
@@ -176,6 +196,11 @@ impl Default for AppConfig {
             resume_on_rate_limit: true,
             requests_per_minute: 0,
             mcp_servers: Vec::new(),
+            auto_compact: true,
+            auto_compact_threshold: default_compact_threshold(),
+            scrub_secrets: true,
+            hooks: crate::agent::hooks::HooksConfig::default(),
+            trusted_projects: Vec::new(),
             providers: BTreeMap::new(),
         }
     }
@@ -292,6 +317,27 @@ impl AppConfig {
             .get(provider_id)
             .and_then(|p| p.api_key.as_deref())
             .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn is_project_trusted(&self, cwd: &std::path::Path) -> bool {
+        let needle = cwd.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+        self.trusted_projects.iter().any(|p| {
+            let clean = p.trim_end_matches(['\\', '/']);
+            #[cfg(windows)]
+            {
+                clean.eq_ignore_ascii_case(&needle)
+            }
+            #[cfg(not(windows))]
+            {
+                clean == needle
+            }
+        })
+    }
+
+    pub fn trust_project(&mut self, cwd: &std::path::Path) {
+        if !self.is_project_trusted(cwd) {
+            self.trusted_projects.push(cwd.to_string_lossy().to_string());
+        }
     }
 }
 

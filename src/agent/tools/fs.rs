@@ -140,6 +140,68 @@ pub async fn edit_file(args: &Value, cwd: &Path) -> ToolExecutionOutput {
     ToolExecutionOutput::ok_with_diff(format!("Edited {}", path.display()), diff)
 }
 
+pub async fn multi_edit_file(args: &Value, cwd: &Path) -> ToolExecutionOutput {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return ToolExecutionOutput::err("Missing required argument: path");
+    };
+    let Some(edits) = args.get("edits").and_then(|v| v.as_array()) else {
+        return ToolExecutionOutput::err("Missing required argument: edits (array)");
+    };
+    if edits.is_empty() {
+        return ToolExecutionOutput::err("edits array must not be empty");
+    }
+
+    let path = resolve_path(cwd, raw_path);
+    let original = match tokio::fs::read_to_string(&path).await {
+        Ok(c) => c,
+        Err(e) => {
+            return ToolExecutionOutput::err(format!(
+                "Failed to read {}: {e}",
+                path.display()
+            ))
+        }
+    };
+
+    let mut updated = original.clone();
+    for (idx, edit) in edits.iter().enumerate() {
+        let Some(old_str) = edit.get("old_string").and_then(|v| v.as_str()) else {
+            return ToolExecutionOutput::err(format!("Edit #{}: missing old_string", idx + 1));
+        };
+        let Some(new_str) = edit.get("new_string").and_then(|v| v.as_str()) else {
+            return ToolExecutionOutput::err(format!("Edit #{}: missing new_string", idx + 1));
+        };
+        if old_str.is_empty() {
+            return ToolExecutionOutput::err(format!("Edit #{}: old_string must not be empty", idx + 1));
+        }
+        let occurrences = updated.matches(old_str).count();
+        if occurrences == 0 {
+            return ToolExecutionOutput::err(format!(
+                "Edit #{}: old_string not found in {} (no changes written)",
+                idx + 1,
+                path.display()
+            ));
+        }
+        if occurrences > 1 {
+            return ToolExecutionOutput::err(format!(
+                "Edit #{}: old_string matched {occurrences} times in {} (no changes written)",
+                idx + 1,
+                path.display()
+            ));
+        }
+        updated = updated.replacen(old_str, new_str, 1);
+    }
+
+    if let Err(e) = tokio::fs::write(&path, &updated).await {
+        return ToolExecutionOutput::err(format!("Failed to write {}: {e}", path.display()));
+    }
+
+    let diff = make_unified_diff(&original, &updated);
+    ToolExecutionOutput::ok_with_diff(
+        format!("Applied {} edits to {}", edits.len(), path.display()),
+        diff,
+    )
+}
+
 pub async fn list_dir(args: &Value, cwd: &Path) -> ToolExecutionOutput {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let path = resolve_path(cwd, raw_path);
@@ -242,6 +304,36 @@ mod tests {
         )
         .await;
         assert!(!missing.success);
+
+        let multi = multi_edit_file(
+            &serde_json::json!({
+                "path": "nested/hello.txt",
+                "edits": [
+                    { "old_string": "line one", "new_string": "line 1" },
+                    { "old_string": "line 2", "new_string": "line TWO" }
+                ]
+            }),
+            &dir,
+        )
+        .await;
+        assert!(multi.success);
+        let after = tokio::fs::read_to_string(dir.join("nested/hello.txt")).await.unwrap();
+        assert!(after.contains("line 1\nline TWO"));
+
+        let bad_multi = multi_edit_file(
+            &serde_json::json!({
+                "path": "nested/hello.txt",
+                "edits": [
+                    { "old_string": "line 1", "new_string": "CHANGED" },
+                    { "old_string": "does not exist", "new_string": "nope" }
+                ]
+            }),
+            &dir,
+        )
+        .await;
+        assert!(!bad_multi.success);
+        let unchanged = tokio::fs::read_to_string(dir.join("nested/hello.txt")).await.unwrap();
+        assert!(unchanged.contains("line 1"));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

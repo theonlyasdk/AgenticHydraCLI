@@ -104,3 +104,53 @@ pub fn format_bytes(bytes: usize) -> String {
         format!("{bytes} B")
     }
 }
+
+/// Writes UTF-8 text to the system clipboard.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("Clipboard unavailable: {e}"))?;
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| format!("Clipboard write failed: {e}"))
+}
+
+/// Extracts fenced markdown code blocks from assistant text in order.
+pub fn extract_code_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut in_fence = false;
+    let mut current = Vec::new();
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                blocks.push(current.join("\n"));
+                current.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            current.push(line);
+        }
+    }
+    if in_fence && !current.is_empty() {
+        blocks.push(current.join("\n"));
+    }
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_fenced_code_blocks() {
+        let md = "Intro\n```rust\nfn main() {}\n```\nMiddle\n```\necho hi\n```\n";
+        let blocks = extract_code_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], "fn main() {}");
+        assert_eq!(blocks[1], "echo hi");
+    }
+}

@@ -521,8 +521,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    if alt && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
+        app.pop_queued_message();
+        return;
+    }
+
     if ctrl {
         match key.code {
+            KeyCode::Char('y') => {
+                app.copy_last_assistant();
+                return;
+            }
             KeyCode::Char('k') => {
                 app.open_palette_modal();
                 return;

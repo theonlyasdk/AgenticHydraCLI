@@ -4,9 +4,13 @@ Fast agentic coding CLI written in Rust with a bright cyan TUI, multi-provider s
 
 ## Screenshots
 
-| Startup and Slash Dropdown | Active Session and Media | Provider Setup |
-| --- | --- | --- |
-| ![Startup screen](docs/screenshots/startup.png) | ![Active session](docs/screenshots/chat-tools.png) | ![Providers dialog](docs/screenshots/providers.png) |
+| Startup and Slash Dropdown | Active Session and Media |
+| --- | --- |
+| ![Startup screen](docs/screenshots/startup.png) | ![Active session](docs/screenshots/chat-tools.png) |
+
+| Provider Setup | Settings |
+| --- | --- |
+| ![Providers dialog](docs/screenshots/providers.png) | ![Settings dialog](docs/screenshots/config.png) |
 
 ## Install
 
@@ -23,7 +27,12 @@ hydra
 hydra --cwd C:\path\to\project --mode auto
 hydra --import "C:\path\to\hydra-config.json"
 hydra --continue
+git diff | hydra -p "review this patch" --output-format json
 ```
+
+## Tools
+
+Built-in tools include `Read`, `Create`, `Edit`, `MultiEdit`, `ListDir`, `Grep`, `Glob`, `Bash`, `WebFetch`, `WebSearch`, `Delegate`, and any tools exposed by configured stdio MCP servers.
 
 ## Commands
 
@@ -34,12 +43,15 @@ hydra --continue
 | `/model` | Browse and switch live models for the active provider |
 | `/cd [dir]` | Switch active workspace directory with subfolder completion |
 | `/config` | Searchable settings dialog |
-| `/verbosity` | Toggle high and low tool call verbosity |
+| `/verbosity` | Cycle `high`, `medium`, and `low` tool call verbosity |
 | `/mode` | Cycle `ask`, `auto`, `turbo`, and `plan` modes |
+| `/compact` | Compact older conversation turns to save context |
 | `/plan [goal]` | Draft a checklist and approve it for execution |
 | `/commit` | Draft an agent-generated commit message from staged changes |
 | `/diff` | Review session diffs and revert individual files |
 | `/undo` | Revert the latest file edit |
+| `/edit` | Load the last user prompt back into the composer and rewind |
+| `/copy [code [n]]` | Copy the last assistant reply or a fenced code block |
 | `/rewind` | Rewind or fork from an earlier prompt |
 | `/fork` | Branch the current conversation into a new session |
 | `/sessions` | Search and resume saved conversations |
@@ -48,47 +60,24 @@ hydra --continue
 | `/context` | Token budget breakdown and tool output pruning |
 | `/btw <question>` | Ask a side question in a floating popup |
 | `/init` | Generate a starter `HYDRA.md` memory file |
+| `/trust` | Trust the active workspace for `.hydra/settings.toml` hooks |
 | `/verify [cmd]` | Auto-run check or test command after edits |
-| `/mcp` | Inspect and probe configured stdio MCP servers |
+| `/mcp` | Inspect, probe, and invoke configured stdio MCP servers |
 | `/export [md\|html\|json]` | Export the current session |
 | `/split [diff\|tasks\|context\|off]` | Toggle docked right-hand side pane |
+
+## Project Policy and Hooks
+
+Place an optional `.hydra/settings.toml` inside a repo to define `deny_tools`, `allow_tools`, `deny_commands`, and `[hooks]` (`pre_tool_use`, `post_tool_use`, `on_turn_complete`). Global hooks can live under `[hooks]` in `%LOCALAPPDATA%\ASDK\AgenticHydraCLI\config.toml`. Project hooks execute only after running `/trust` inside that directory.
+
+Detected API keys, bearer tokens, and private keys are redacted automatically from tool outputs before being sent to any provider.
 
 ## Shortcuts
 
 - `Ctrl+K` Command palette
 - `Ctrl+P` Providers and API keys
-- `Ctrl+V` Paste clipboard image as `[Image N]`, or toggle verbosity when no image is copied
-- `Alt+V` Toggle verbosity
-- `Ctrl+O` Expand or collapse tool outputs, diffs, media, and thoughts
-- `Ctrl+X` Remove last attached image
+- `Ctrl+Y` Copy last assistant reply
+- `Ctrl+V` Paste clipboard image as `[Image N]`, or cycle verbosity when no image is copied
+- `Alt+V` Cycle tool call verbosity
+- `Alt+Q` Pop the latest queued follow-up message back into the composer
 - `Shift+Tab` Cycle permission mode
-- `Tab` Complete slash command, `/cd` subfolder, or `@file` mention
-- `@` Search workspace files, `@git`, `@staged`, and `@errors`
-- `Esc` Dismiss popup, cancel running turn, or close dialog
-
-## Providers and Config
-
-Built-in presets cover NVIDIA NIM, OpenRouter, OpenAI, Google Gemini, Groq, Anthropic Claude, and custom local OpenAI-compatible servers such as Ollama, LM Studio, and vLLM.
-
-Config, sessions, usage, logs, and custom commands live at:
-
-```text
-%LOCALAPPDATA%\ASDK\AgenticHydraCLI\
-```
-
-API keys are stored in the OS keyring when available, with config and environment variable fallback.
-
-Custom slash prompt commands can be added as markdown files under `.hydra\commands\*.md` using `{{args}}`, `{{cwd}}`, and `{{git}}`.
-
-MCP stdio servers can be configured in `config.toml`:
-
-```toml
-[[mcp_servers]]
-name = "github"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-```
-
-## License
-
-MIT
