@@ -1,0 +1,8 @@
+/target
+*.tmp
+*.log
+hydra-export-*.md
+hydra-export-*.html
+hydra-export-*.json
+.DS_Store
+Thumbs.db

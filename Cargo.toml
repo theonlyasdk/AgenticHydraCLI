@@ -1,0 +1,48 @@
+[package]
+name = "agentic-hydra-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, animated agentic coding CLI combining Claude Code headers with AGY composer & tool call mechanics"
+license = "MIT"
+
+[[bin]]
+name = "hydra"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+arboard = "3.4"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+directories = "6.0"
+futures-util = "0.3"
+globset = "0.4"
+ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(not(windows))'.dependencies]
+keyring = "3.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

@@ -1,0 +1,427 @@
+use std::collections::BTreeMap;
+
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, ToolSpec};
+use crate::agent::message::{ChatMessage, Role, ToolCall, Usage};
+use crate::config::secrets::redact_secret;
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn to_openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match msg.role {
+            Role::System => out.push(json!({ "role": "system", "content": msg.content })),
+            Role::User => {
+                if msg.images.is_empty() {
+                    out.push(json!({ "role": "user", "content": msg.content }));
+                } else {
+                    let mut parts = vec![json!({ "type": "text", "text": msg.content })];
+                    for img in &msg.images {
+                        let data_url = format!("data:{};base64,{}", img.mime_type, img.base64_data);
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }));
+                    }
+                    out.push(json!({ "role": "user", "content": parts }));
+                }
+            }
+            Role::Assistant => {
+                if msg.tool_calls.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": msg.content }));
+                } else {
+                    let calls: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": if tc.arguments.trim().is_empty() { "{}" } else { &tc.arguments }
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if msg.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(msg.content.clone())
+                    };
+                    out.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": calls
+                    }));
+                }
+            }
+            Role::Tool => {
+                out.push(json!({
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                    "content": msg.content
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn to_openai_tools(tools: &[ToolSpec]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters
+                }
+            })
+        })
+        .collect()
+}
+
+pub async fn stream_chat(
+    client: &reqwest::Client,
+    runtime: &ProviderRuntime,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    tx: mpsc::UnboundedSender<StreamDelta>,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let url = format!("{}/chat/completions", runtime.base_url.trim_end_matches('/'));
+    let mut body = json!({
+        "model": runtime.model,
+        "messages": to_openai_messages(messages),
+        "stream": true,
+        "max_tokens": runtime.max_output_tokens,
+    });
+
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(to_openai_tools(tools));
+        body["tool_choice"] = json!("auto");
+    }
+
+    // Attempt with stream_options for token usage; retry once without if rejected.
+    let mut include_usage = true;
+    let resp = loop {
+        let mut req_body = body.clone();
+        if include_usage {
+            req_body["stream_options"] = json!({ "include_usage": true });
+        }
+
+        let mut req = client.post(&url).json(&req_body);
+        if let Some(key) = runtime.api_key.as_deref().filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        if runtime.provider_id == "openrouter" {
+            req = req
+                .header("HTTP-Referer", "https://github.com/theonlyasdk/AgenticHydraCLI")
+                .header("X-Title", "AgenticHydraCLI");
+        }
+
+        let send_fut = req.send();
+        let res = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            r = send_fut => r.map_err(|e| redact_secret(&format!("Request failed: {e}"), runtime.api_key.as_deref()))?,
+        };
+
+        if res.status().is_success() {
+            break res;
+        }
+
+        let status = res.status();
+        let err_text = res.text().await.unwrap_or_default();
+        if include_usage
+            && (status.as_u16() == 400 || status.as_u16() == 422)
+            && err_text.to_lowercase().contains("stream_options")
+        {
+            include_usage = false;
+            continue;
+        }
+
+        let snippet = extract_error_message(&err_text);
+        return Err(redact_secret(
+            &format!("HTTP {status}: {snippet}"),
+            runtime.api_key.as_deref(),
+        ));
+    };
+
+    let mut byte_stream = resp.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut partial_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+    let mut utf8_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            item = byte_stream.next() => item,
+        };
+
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res
+            .map_err(|e| redact_secret(&format!("Stream error: {e}"), runtime.api_key.as_deref()))?;
+        utf8_buf.extend_from_slice(&chunk);
+
+        let text = match std::str::from_utf8(&utf8_buf) {
+            Ok(valid) => {
+                let s = valid.to_string();
+                utf8_buf.clear();
+                s
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                let s = String::from_utf8_lossy(&utf8_buf[..valid_up_to]).to_string();
+                let remainder = utf8_buf[valid_up_to..].to_vec();
+                utf8_buf = remainder;
+                s
+            }
+        };
+
+        for payload in parser.push_str(&text) {
+            process_sse_payload(&payload, &mut partial_tools, &tx)?;
+        }
+    }
+
+    for payload in parser.finish() {
+        process_sse_payload(&payload, &mut partial_tools, &tx)?;
+    }
+
+    for (_, pt) in partial_tools {
+        if !pt.name.is_empty() {
+            let _ = tx.send(StreamDelta::ToolCallComplete(ToolCall {
+                id: if pt.id.is_empty() {
+                    format!("call_{}", pt.name)
+                } else {
+                    pt.id
+                },
+                name: pt.name,
+                arguments: if pt.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    pt.arguments
+                },
+            }));
+        }
+    }
+
+    let _ = tx.send(StreamDelta::Done);
+    Ok(())
+}
+
+fn process_sse_payload(
+    payload: &str,
+    partial_tools: &mut BTreeMap<usize, PartialToolCall>,
+    tx: &mpsc::UnboundedSender<StreamDelta>,
+) -> Result<(), String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return Ok(());
+    }
+
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("Unknown provider error");
+        return Err(msg.to_string());
+    }
+
+    if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
+        let input_tokens = usage
+            .get("prompt_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tokens = usage
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let thinking_tokens = usage
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if input_tokens > 0 || output_tokens > 0 || thinking_tokens > 0 {
+            let _ = tx.send(StreamDelta::Usage(Usage {
+                input_tokens,
+                output_tokens,
+                thinking_tokens,
+            }));
+        }
+    }
+
+    let Some(choices) = val.get("choices").and_then(|c| c.as_array()) else {
+        return Ok(());
+    };
+
+    for choice in choices {
+        let Some(delta) = choice.get("delta") else {
+            continue;
+        };
+
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|v| v.as_str())
+        {
+            if !reasoning.is_empty() {
+                let _ = tx.send(StreamDelta::Thinking(reasoning.to_string()));
+            }
+        }
+
+        if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+            if !content.is_empty() {
+                let _ = tx.send(StreamDelta::Text(content.to_string()));
+            }
+        }
+
+        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let entry = partial_tools.entry(idx).or_default();
+                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        entry.id = id.to_string();
+                    }
+                }
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                        entry.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn fetch_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<ModelInfo>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if let Some(key) = api_key.filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| redact_secret(&format!("Connection failed: {e}"), api_key))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(redact_secret(
+            &format!("HTTP {status}: {}", extract_error_message(&body)),
+            api_key,
+        ));
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid /models JSON: {e}"))?;
+
+    let mut models = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                let label = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                models.push(ModelInfo {
+                    id: id.to_string(),
+                    label,
+                });
+            }
+        }
+    }
+
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    Ok(models)
+}
+
+fn extract_error_message(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
+            return msg.to_string();
+        }
+        if let Some(msg) = val.get("detail").and_then(|v| v.as_str()) {
+            return msg.to_string();
+        }
+        if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+            return msg.to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "Empty error response".to_string()
+    } else if trimmed.len() > 180 {
+        format!("{}…", &trimmed[..180])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_chunked_tool_calls_and_reasoning() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut partial = BTreeMap::new();
+
+        process_sse_payload(
+            r#"{"choices":[{"delta":{"reasoning_content":"Step 1. "}}]}"#,
+            &mut partial,
+            &tx,
+        )
+        .unwrap();
+        process_sse_payload(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Read","arguments":"{\"path\":"}}]}}]}"#,
+            &mut partial,
+            &tx,
+        )
+        .unwrap();
+        process_sse_payload(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}}]}}]}"#,
+            &mut partial,
+            &tx,
+        )
+        .unwrap();
+
+        assert!(matches!(rx.try_recv().unwrap(), StreamDelta::Thinking(s) if s == "Step 1. "));
+        assert_eq!(partial[&0].id, "c1");
+        assert_eq!(partial[&0].name, "Read");
+        assert_eq!(partial[&0].arguments, r#"{"path":"src/main.rs"}"#);
+    }
+}

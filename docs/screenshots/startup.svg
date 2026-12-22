@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 520" width="920" height="520">
+  <defs>
+    <linearGradient id="composerGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="35%" stop-color="#38bdf8"/>
+      <stop offset="68%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <style>
+      .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 14px; }
+      .sm { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 13px; }
+      .title { font-family: "Segoe UI", system-ui, sans-serif; font-size: 12px; fill: #94a3b8; }
+    </style>
+  </defs>
+  <rect width="920" height="520" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <!-- Title bar -->
+  <rect width="920" height="36" rx="12" fill="#161b22"/>
+  <rect y="24" width="920" height="12" fill="#161b22"/>
+  <circle cx="22" cy="18" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="18" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="18" r="6" fill="#27c93f"/>
+  <text x="460" y="22" text-anchor="middle" class="title">hydra — AgenticHydraCLI</text>
+
+  <!-- Startup rounded cyan box -->
+  <rect x="130" y="72" width="660" height="176" rx="10" fill="#0d1117" stroke="#22d3ee" stroke-width="1.5"/>
+  <rect x="152" y="62" width="144" height="20" fill="#0d1117"/>
+  <text x="160" y="77" class="mono" fill="#67e8f9" font-weight="700">AgenticHydraCLI</text>
+
+  <!-- Pixel Hydra mascot -->
+  <g transform="translate(412,102)">
+    <rect x="12" y="0" width="12" height="10" fill="#a5f3fc"/>
+    <rect x="48" y="0" width="12" height="10" fill="#a5f3fc"/>
+    <rect x="72" y="0" width="12" height="10" fill="#a5f3fc"/>
+    <rect x="12" y="10" width="12" height="10" fill="#22d3ee"/>
+    <rect x="36" y="10" width="48" height="10" fill="#22d3ee"/>
+    <rect x="12" y="20" width="72" height="10" fill="#22d3ee"/>
+    <rect x="0" y="30" width="96" height="20" fill="#22d3ee"/>
+    <rect x="24" y="30" width="12" height="20" fill="#0a0f18"/>
+    <rect x="60" y="30" width="12" height="20" fill="#0a0f18"/>
+    <rect x="0" y="50" width="96" height="10" fill="#06b6d4"/>
+    <rect x="12" y="60" width="12" height="10" fill="#06b6d4"/>
+    <rect x="30" y="60" width="12" height="10" fill="#06b6d4"/>
+    <rect x="54" y="60" width="12" height="10" fill="#06b6d4"/>
+    <rect x="72" y="60" width="12" height="10" fill="#06b6d4"/>
+  </g>
+  <text x="460" y="205" text-anchor="middle" class="mono">
+    <tspan fill="#f1f5f9">nemotron-3-ultra-550b-a55b</tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#94a3b8">NVIDIA NIM</tspan>
+  </text>
+  <text x="460" y="227" text-anchor="middle" class="sm" fill="#64748b">C:\Users\User\Documents\GitHub\AgenticHydraCLI</text>
+
+  <!-- Composer top gradient rule -->
+  <line x1="20" y1="316" x2="900" y2="316" stroke="url(#composerGrad)" stroke-width="2"/>
+  <text x="20" y="340" class="mono">
+    <tspan fill="#38bdf8" font-weight="700">&gt; </tspan>
+    <tspan fill="#f1f5f9">/</tspan>
+    <tspan fill="#67e8f9">▌</tspan>
+  </text>
+  <!-- Bottom ctx rule -->
+  <line x1="20" y1="360" x2="800" y2="360" stroke="#374151" stroke-width="1"/>
+  <text x="812" y="364" class="sm" fill="#94a3b8">ctx 0%</text>
+  <line x1="874" y1="360" x2="900" y2="360" stroke="#374151" stroke-width="1"/>
+
+  <!-- Slash dropdown -->
+  <g transform="translate(20,386)">
+    <text y="0" class="mono">
+      <tspan fill="#38bdf8" font-weight="700">&gt; /providers</tspan>
+      <tspan x="210" fill="#94a3b8">Configure API keys, base URLs and test connections</tspan>
+    </text>
+    <text y="22" class="mono">
+      <tspan fill="#f1f5f9">  /import</tspan>
+      <tspan x="210" fill="#64748b">Import a Hydra mobile config JSON</tspan>
+    </text>
+    <text y="44" class="mono">
+      <tspan fill="#f1f5f9">  /model</tspan>
+      <tspan x="210" fill="#64748b">Switch active model with live search and fetch</tspan>
+    </text>
+    <text y="66" class="mono">
+      <tspan fill="#f1f5f9">  /commit</tspan>
+      <tspan x="210" fill="#64748b">Draft an agent-generated git commit</tspan>
+    </text>
+    <text y="88" class="mono">
+      <tspan fill="#f1f5f9">  /cd</tspan>
+      <tspan x="210" fill="#64748b">Switch active workspace directory with completion</tspan>
+    </text>
+    <text y="108" class="sm" fill="#64748b">  ↓ 17 more</text>
+  </g>
+
+  <!-- Status bar -->
+  <text x="20" y="508" class="sm" fill="#64748b">esc to cancel</text>
+  <text x="900" y="508" text-anchor="end" class="sm">
+    <tspan fill="#f472b6" font-weight="700">turbo</tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#94a3b8">nemotron-3-ultra-550b-a55b</tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#94a3b8">think</tspan>
+    <tspan fill="#64748b"> · </tspan>
+    <tspan fill="#4ade80">█ 100%</tspan>
+  </text>
+</svg>
