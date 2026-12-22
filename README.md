@@ -6,7 +6,7 @@ Fast agentic coding CLI written in Rust with a bright cyan TUI, multi-provider s
 
 | Startup and Slash Dropdown | Active Session and Media | Provider Setup |
 | --- | --- | --- |
-| ![Startup screen](docs/screenshots/startup.svg) | ![Active session](docs/screenshots/chat-tools.svg) | ![Providers dialog](docs/screenshots/providers.svg) |
+| ![Startup screen](docs/screenshots/startup.png) | ![Active session](docs/screenshots/chat-tools.png) | ![Providers dialog](docs/screenshots/providers.png) |
 
 ## Install
 
