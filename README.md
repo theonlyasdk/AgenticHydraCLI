@@ -81,3 +81,7 @@ Detected API keys, bearer tokens, and private keys are redacted automatically fr
 - `Alt+V` Cycle tool call verbosity
 - `Alt+Q` Pop the latest queued follow-up message back into the composer
 - `Shift+Tab` Cycle permission mode
+
+## License
+
+MIT. Copyright (c) 2026 ASDK. See [LICENSE](LICENSE) for the full text.
