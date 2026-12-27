@@ -5,11 +5,13 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, StreamError, ToolSpec};
+use crate::agent::llm::{
+    format_http_error, format_reqwest_error, ModelInfo, ProviderRuntime, SseParser, StreamDelta,
+    StreamError, ToolSpec, STREAM_IDLE_TIMEOUT,
+};
 use crate::agent::message::{ChatMessage, Role, ToolCall, Usage};
 use crate::agent::rate_limits::{note_response_headers, rate_limit_wait_ms};
 use crate::config::providers::find_preset;
-use crate::config::secrets::redact_secret;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -89,13 +91,37 @@ fn to_anthropic_payload(messages: &[ChatMessage]) -> (String, Vec<Value>) {
                 }
             }
             Role::Tool => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
+                    "content": msg.content
+                });
+                // Anthropic requires consecutive tool_result blocks (from parallel tool calls)
+                // to be batched inside a single `user` message.
+                let merge_into_prev = out
+                    .last()
+                    .and_then(|v| v.get("role").and_then(|r| r.as_str()))
+                    == Some("user")
+                    && out
+                        .last()
+                        .and_then(|v| v.get("content").and_then(|c| c.as_array()))
+                        .map(|arr| {
+                            arr.iter()
+                                .all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                        })
+                        .unwrap_or(false);
+                if merge_into_prev {
+                    if let Some(arr) = out
+                        .last_mut()
+                        .and_then(|v| v.get_mut("content").and_then(|c| c.as_array_mut()))
+                    {
+                        arr.push(block);
+                        continue;
+                    }
+                }
                 out.push(json!({
                     "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": msg.tool_call_id.clone().unwrap_or_default(),
-                        "content": msg.content
-                    }]
+                    "content": [block]
                 }));
             }
         }
@@ -104,17 +130,32 @@ fn to_anthropic_payload(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     (system_parts.join("\n\n"), out)
 }
 
-fn to_anthropic_tools(tools: &[ToolSpec]) -> Vec<Value> {
+fn to_anthropic_tools(tools: &[ToolSpec], cache_enabled: bool) -> Vec<Value> {
+    let last_idx = tools.len().saturating_sub(1);
     tools
         .iter()
-        .map(|t| {
-            json!({
+        .enumerate()
+        .map(|(idx, t)| {
+            let mut spec = json!({
                 "name": t.name,
                 "description": t.description,
                 "input_schema": t.parameters
-            })
+            });
+            if cache_enabled && idx == last_idx {
+                spec["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            spec
         })
         .collect()
+}
+
+fn supports_anthropic_thinking(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    lower.contains("claude-3-7")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-opus-4")
+        || lower.contains("claude-haiku-4")
+        || lower.contains("claude-4")
 }
 
 pub async fn stream_chat(
@@ -142,10 +183,31 @@ pub async fn stream_chat(
     });
 
     if !system_prompt.is_empty() {
-        body["system"] = Value::String(system_prompt);
+        if runtime.prompt_cache_enabled {
+            body["system"] = json!([{
+                "type": "text",
+                "text": system_prompt,
+                "cache_control": { "type": "ephemeral" }
+            }]);
+        } else {
+            body["system"] = Value::String(system_prompt);
+        }
     }
     if !tools.is_empty() {
-        body["tools"] = Value::Array(to_anthropic_tools(tools));
+        body["tools"] = Value::Array(to_anthropic_tools(tools, runtime.prompt_cache_enabled));
+    }
+    if runtime.thinking_enabled
+        && supports_anthropic_thinking(&runtime.model)
+        && runtime.max_output_tokens > 2048
+    {
+        let budget = runtime
+            .max_output_tokens
+            .saturating_sub(1024)
+            .clamp(1024, 8192);
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": budget
+        });
     }
 
     let req = client
@@ -156,7 +218,7 @@ pub async fn stream_chat(
 
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        r = req.send() => r.map_err(|e| redact_secret(&format!("Request failed: {e}"), Some(key)))?,
+        r = req.send() => r.map_err(|e| format_reqwest_error(&e, "connecting to Anthropic", Some(key)))?,
     };
 
     if !resp.status().is_success() {
@@ -172,10 +234,7 @@ pub async fn stream_chat(
             .and_then(|v| v.to_str().ok())
             .map(String::from);
         let text = resp.text().await.unwrap_or_default();
-        let message = redact_secret(
-            &format!("HTTP {status}: {}", text.chars().take(200).collect::<String>()),
-            Some(key),
-        );
+        let message = format_http_error(status, &text.chars().take(200).collect::<String>(), Some(key));
         if status.as_u16() == 429 {
             let wait_ms = rate_limit_wait_ms(
                 &runtime.provider_id,
@@ -208,17 +267,29 @@ pub async fn stream_chat(
     let mut blocks: BTreeMap<usize, PartialBlock> = BTreeMap::new();
     let mut usage = Usage::default();
     let mut utf8_buf: Vec<u8> = Vec::new();
+    let mut saw_message_stop = false;
 
     loop {
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            item = byte_stream.next() => item,
+            res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, byte_stream.next()) => {
+                match res {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(StreamError::Other(format!(
+                            "Connection stalled: no data received from Anthropic for {}s. Your internet may have disconnected or the server stopped responding. Partial output was kept.",
+                            STREAM_IDLE_TIMEOUT.as_secs()
+                        )));
+                    }
+                }
+            }
         };
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let chunk = chunk_res
-            .map_err(|e| redact_secret(&format!("Stream error: {e}"), Some(key)))?;
+        let chunk = chunk_res.map_err(|e| {
+            format_reqwest_error(&e, "streaming response from Anthropic", Some(key))
+        })?;
         utf8_buf.extend_from_slice(&chunk);
 
         let text = match std::str::from_utf8(&utf8_buf) {
@@ -236,12 +307,19 @@ pub async fn stream_chat(
         };
 
         for payload in parser.push_str(&text) {
-            process_payload(&payload, &mut blocks, &mut usage, &tx)?;
+            saw_message_stop |= process_payload(&payload, &mut blocks, &mut usage, &tx)?;
         }
     }
 
     for payload in parser.finish() {
-        process_payload(&payload, &mut blocks, &mut usage, &tx)?;
+        saw_message_stop |= process_payload(&payload, &mut blocks, &mut usage, &tx)?;
+    }
+
+    if !saw_message_stop {
+        return Err(StreamError::Other(
+            "Stream interrupted: connection to Anthropic closed before the response finished (network drop or server reset). Partial output was kept."
+                .to_string(),
+        ));
     }
 
     if !usage.is_zero() {
@@ -256,14 +334,17 @@ fn process_payload(
     blocks: &mut BTreeMap<usize, PartialBlock>,
     usage: &mut Usage,
     tx: &mpsc::UnboundedSender<StreamDelta>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let val: Value = match serde_json::from_str(payload.trim()) {
         Ok(v) => v,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
 
     let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match event_type {
+        "message_stop" => {
+            return Ok(true);
+        }
         "error" => {
             let msg = val
                 .pointer("/error/message")
@@ -277,6 +358,18 @@ fn process_payload(
                 .and_then(|v| v.as_u64())
             {
                 usage.input_tokens = in_tok;
+            }
+            if let Some(cache_read) = val
+                .pointer("/message/usage/cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                usage.cache_read_tokens = cache_read;
+            }
+            if let Some(cache_create) = val
+                .pointer("/message/usage/cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                usage.cache_creation_tokens = cache_create;
             }
         }
         "message_delta" => {
@@ -352,7 +445,7 @@ fn process_payload(
         _ => {}
     }
 
-    Ok(())
+    Ok(false)
 }
 
 pub async fn fetch_models(
@@ -423,15 +516,53 @@ pub async fn ping(
         .header("anthropic-version", ANTHROPIC_VERSION)
         .send()
         .await
-        .map_err(|e| redact_secret(&format!("Connection failed: {e}"), Some(key)))?;
+        .map_err(|e| format_reqwest_error(&e, "connecting to Anthropic", Some(key)))?;
     if resp.status().is_success() {
         return Ok(());
     }
     let _ = model;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    Err(redact_secret(
-        &format!("HTTP {status}: {}", body.chars().take(160).collect::<String>()),
-        Some(key),
-    ))
+    Err(format_http_error(status, &body.chars().take(160).collect::<String>(), Some(key)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_consecutive_tool_results_into_one_user_message() {
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("", vec![]),
+            ChatMessage::tool_result("t1", "Read", "a"),
+            ChatMessage::tool_result("t2", "Grep", "b"),
+        ];
+        let (sys, out) = to_anthropic_payload(&msgs);
+        assert_eq!(sys, "sys");
+        assert_eq!(out.len(), 2); // user("hi") + merged user([tool_result, tool_result])
+        let blocks = out[1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "t1");
+        assert_eq!(blocks[1]["tool_use_id"], "t2");
+    }
+
+    #[test]
+    fn marks_last_tool_for_ephemeral_caching() {
+        let specs = vec![
+            ToolSpec::new("Read", "r", json!({"type": "object"})),
+            ToolSpec::new("Edit", "e", json!({"type": "object"})),
+        ];
+        let out = to_anthropic_tools(&specs, true);
+        assert!(out[0].get("cache_control").is_none());
+        assert_eq!(out[1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn detects_extended_thinking_models() {
+        assert!(supports_anthropic_thinking("claude-sonnet-4-20250514"));
+        assert!(supports_anthropic_thinking("claude-3-7-sonnet-latest"));
+        assert!(!supports_anthropic_thinking("claude-3-5-haiku-latest"));
+    }
 }

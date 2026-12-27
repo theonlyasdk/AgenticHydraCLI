@@ -1,4 +1,5 @@
 /target
+/bin/
 *.tmp
 *.log
 hydra-export-*.md

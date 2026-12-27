@@ -68,6 +68,14 @@ pub enum AgentEvent {
     SecretsScrubbed {
         count: usize,
     },
+    ProviderFailover {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    TodoUpdated {
+        items: Vec<(String, bool)>,
+    },
     PermissionNeeded(PermissionRequest),
     TurnFinished {
         cancelled: bool,
@@ -88,6 +96,13 @@ pub enum AgentEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum ModelProbeResult {
+    Ok(Duration),
+    RateLimited(String),
+    Failed(String),
+}
+
 #[derive(Debug)]
 pub enum ProviderEvent {
     ModelsFetched {
@@ -98,6 +113,21 @@ pub enum ProviderEvent {
         provider_id: String,
         result: Result<Duration, String>,
     },
+    ModelProbeStarted {
+        provider_id: String,
+        model: String,
+    },
+    ModelProbeResult {
+        provider_id: String,
+        model: String,
+        result: ModelProbeResult,
+    },
+    ModelProbeFinished {
+        provider_id: String,
+        ok_count: usize,
+        failed_count: usize,
+        rate_limited_count: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -107,4 +137,11 @@ pub enum AppEvent {
     CommitGenerated(Result<String, String>),
     McpProbed(Vec<McpServerStatus>),
     VerifyFinished { passed: bool, output: String, cmd: String },
+    CompactFinished {
+        compacted: Vec<ChatMessage>,
+        before: u64,
+        after: u64,
+        used_llm: bool,
+    },
+    PromptEnhanced(Result<String, String>),
 }

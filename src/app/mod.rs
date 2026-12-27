@@ -1,3 +1,6 @@
+mod events;
+mod slash;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,9 +18,10 @@ use crate::agent::message::{
     ImageAttachment, NoticeLevel, ToolCallEntry, ToolStatus, TranscriptItem, TranscriptKind, Usage,
 };
 use crate::agent::prompt::build_system_prompt;
+use crate::agent::skills::{load_skills, SkillMeta};
 use crate::agent::rate_limits::{is_rate_limit_notice, rate_limit_notice, RateLimitPolicy};
 use crate::agent::snapshots::FileSnapshot;
-use crate::agent::{spawn_agent_turn, spawn_btw_query, AgentTurnParams};
+use crate::agent::{spawn_agent_turn, spawn_btw_query, spawn_compact_llm, spawn_enhance_prompt, AgentTurnParams};
 use crate::commands::custom::{interpolate_template, load_custom_commands, CustomPromptCommand};
 use crate::commands::{filter_commands, SlashCommand};
 use crate::config::export::export_session;
@@ -25,8 +29,8 @@ use crate::config::project::ProjectSettings;
 use crate::config::providers::{find_preset, PROVIDER_PRESETS};
 use crate::config::secrets::{delete_key, resolve_key, store_key, KeySource};
 use crate::config::sessions::{
-    delete_session, derive_session_title, list_sessions, load_session, new_session_id,
-    save_session, SavedSession, SavedTurn, SessionMeta,
+    delete_session, derive_session_title, latest_session_for_cwd, list_sessions, load_session,
+    new_session_id, save_session, SavedSession, SavedTranscriptKind, SavedTurn, SessionMeta,
 };
 use crate::config::usage_store::UsageStore;
 use crate::config::{config_path, AppConfig, PermissionMode, Verbosity};
@@ -56,6 +60,7 @@ pub enum ActiveModal {
     Plan,
     Rewind,
     Mcp,
+    Find,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -250,6 +255,13 @@ pub struct ModelModalState {
     pub selected_idx: usize,
     pub fetching: bool,
     pub models: Vec<String>,
+    pub testing: bool,
+    pub probe_done: usize,
+    pub probe_total: usize,
+    pub probe_results: HashMap<String, crate::events::ModelProbeResult>,
+    pub probing_models: HashSet<String>,
+    pub show_hidden: bool,
+    pub probe_cancel: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -398,6 +410,8 @@ impl ComposerState {
 
 pub struct App {
     pub should_quit: bool,
+    pub exit_requested: bool,
+    pub exit_deadline: Option<Instant>,
     pub cwd: PathBuf,
     pub config: AppConfig,
     pub view: ViewMode,
@@ -417,10 +431,17 @@ pub struct App {
     pub tasks_selected: usize,
     pub last_failed_bash_output: Option<String>,
     pub project_memory: Option<ProjectMemory>,
+    pub skills: Vec<SkillMeta>,
     pub palette_query: String,
     pub palette_selected: usize,
     pub btw: Option<BtwState>,
     pub click_rows: Vec<(u16, u64)>,
+    pub item_line_offsets: Vec<(u64, usize)>,
+    pub total_transcript_lines: usize,
+    pub find_query: String,
+    pub find_selected: usize,
+    pub find_prompts_only: bool,
+    pub enhancing_prompt: bool,
     pub media_strip_row: Option<u16>,
     pub usage_store: UsageStore,
     pub session_requests: u64,
@@ -461,6 +482,7 @@ pub struct App {
     pub is_working: bool,
     pub current_turn_id: u64,
     pub cancel_token: Option<CancellationToken>,
+    pub live_mode_tx: Option<tokio::sync::watch::Sender<PermissionMode>>,
     pub pending_permission: Option<PermissionRequest>,
     pub anim: AnimState,
     pub app_tx: mpsc::UnboundedSender<AppEvent>,
@@ -476,7 +498,7 @@ impl App {
         config: AppConfig,
         app_tx: mpsc::UnboundedSender<AppEvent>,
     ) -> Self {
-        let anim = AnimState::new(config.animations_enabled);
+        let anim = AnimState::with_parts(config.animations_enabled, config.anim_parts);
         let provider_modal = ProviderModalState::new(&config);
         let active_model_list = PROVIDER_PRESETS
             .iter()
@@ -491,9 +513,12 @@ impl App {
         let usage_store = UsageStore::load();
         let custom_commands = load_custom_commands(&cwd);
         let project_settings = ProjectSettings::load(&cwd);
+        let skills = load_skills(&cwd, project_settings.as_ref());
 
         Self {
             should_quit: false,
+            exit_requested: false,
+            exit_deadline: None,
             cwd,
             config,
             view: ViewMode::Startup,
@@ -504,6 +529,13 @@ impl App {
                 selected_idx: 0,
                 fetching: false,
                 models: active_model_list,
+                testing: false,
+                probe_done: 0,
+                probe_total: 0,
+                probe_results: HashMap::new(),
+                probing_models: HashSet::new(),
+                show_hidden: false,
+                probe_cancel: None,
             },
             config_selected_idx: 0,
             config_search: String::new(),
@@ -518,10 +550,17 @@ impl App {
             tasks_selected: 0,
             last_failed_bash_output: None,
             project_memory,
+            skills,
             palette_query: String::new(),
             palette_selected: 0,
             btw: None,
             click_rows: Vec::new(),
+            item_line_offsets: Vec::new(),
+            total_transcript_lines: 0,
+            find_query: String::new(),
+            find_selected: 0,
+            find_prompts_only: false,
+            enhancing_prompt: false,
             media_strip_row: None,
             usage_store,
             session_requests: 0,
@@ -562,6 +601,7 @@ impl App {
             is_working: false,
             current_turn_id: 0,
             cancel_token: None,
+            live_mode_tx: None,
             pending_permission: None,
             anim,
             app_tx,
@@ -585,10 +625,11 @@ impl App {
     }
 
     pub fn context_pct(&self) -> u8 {
-        if self.config.context_window == 0 {
+        let win = self.config.effective_context_window(&self.active_model());
+        if win == 0 {
             return 0;
         }
-        let pct = (self.context_tokens as f64 / self.config.context_window as f64) * 100.0;
+        let pct = (self.context_tokens as f64 / win as f64) * 100.0;
         pct.round().clamp(0.0, 100.0) as u8
     }
 
@@ -707,6 +748,12 @@ impl App {
             })
             .collect();
 
+        let transcript: Vec<SavedTranscriptKind> = self
+            .transcript
+            .iter()
+            .map(|item| SavedTranscriptKind::from_kind(&item.kind))
+            .collect();
+
         let saved = SavedSession {
             id: self.session_id.clone(),
             title: self.session_title.clone(),
@@ -718,6 +765,7 @@ impl App {
             total_usage: self.total_usage,
             history: self.history.clone(),
             preview_turns,
+            transcript,
         };
         if save_session(&saved).is_ok() {
             self.sessions_cache = list_sessions();
@@ -741,18 +789,24 @@ impl App {
         self.history = s.history;
         self.context_tokens = estimate_context_tokens(&self.history);
         self.transcript.clear();
-        for t in s.preview_turns {
-            if t.role == "user" {
-                self.push_item(TranscriptKind::UserPrompt {
-                    text: t.text,
-                    timestamp: t.timestamp,
-                    attached_summary: None,
-                });
-            } else {
-                self.push_item(TranscriptKind::AssistantText {
-                    text: t.text,
-                    streaming: false,
-                });
+        if !s.transcript.is_empty() {
+            for item in s.transcript {
+                self.push_item(item.into_kind());
+            }
+        } else {
+            for t in s.preview_turns {
+                if t.role == "user" {
+                    self.push_item(TranscriptKind::UserPrompt {
+                        text: t.text,
+                        timestamp: t.timestamp,
+                        attached_summary: None,
+                    });
+                } else {
+                    self.push_item(TranscriptKind::AssistantText {
+                        text: t.text,
+                        streaming: false,
+                    });
+                }
             }
         }
         self.view = ViewMode::Chat;
@@ -769,6 +823,20 @@ impl App {
         if let Some(latest) = self.sessions_cache.first().cloned() {
             self.resume_session_path(&latest.path);
         }
+    }
+
+    pub fn resume_latest_session_for_cwd(&mut self) -> bool {
+        let Some(latest) = latest_session_for_cwd(&self.cwd, &self.sessions_cache).cloned() else {
+            return false;
+        };
+        let title = latest.title.clone();
+        self.resume_session_path(&latest.path);
+        self.anim.show_toast(
+            format!("Auto-resumed: {title} (/new for fresh)"),
+            ToastLevel::Info,
+            Duration::from_secs(3),
+        );
+        true
     }
 
     pub fn delete_selected_session(&mut self) {
@@ -895,6 +963,7 @@ impl App {
             model,
             max_output_tokens: 256,
             thinking_enabled: false,
+            prompt_cache_enabled: self.config.prompt_cache_enabled,
             rate_limit: RateLimitPolicy::for_provider(
                 preset.id,
                 self.config.prevent_rate_limits,
@@ -1455,6 +1524,7 @@ impl App {
             self.config.permission_mode,
             &routed_model,
             self.project_memory.as_ref(),
+            &self.skills,
         );
         if let Some(first) = self.history.first_mut() {
             if matches!(first.role, crate::agent::message::Role::System) {
@@ -1482,6 +1552,7 @@ impl App {
             model: routed_model,
             max_output_tokens: self.config.max_output_tokens,
             thinking_enabled: self.config.thinking_enabled,
+            prompt_cache_enabled: self.config.prompt_cache_enabled,
             rate_limit: RateLimitPolicy::for_provider(
                 preset.id,
                 self.config.prevent_rate_limits,
@@ -1490,20 +1561,64 @@ impl App {
             ),
         };
 
+        let mut fallback_runtimes = Vec::new();
+        for fb_id in &self.config.fallback_providers {
+            if fb_id == preset.id {
+                continue;
+            }
+            if let Some(fb_preset) = crate::config::providers::find_preset(fb_id) {
+                let (fb_key, _) = resolve_key(&self.config, fb_preset.id);
+                if fb_preset.requires_key && fb_key.is_none() {
+                    continue;
+                }
+                fallback_runtimes.push(ProviderRuntime {
+                    provider_id: fb_preset.id.to_string(),
+                    api_style: fb_preset.api_style,
+                    base_url: self.config.effective_base_url(fb_preset.id),
+                    api_key: fb_key,
+                    model: self.config.effective_model(fb_preset.id),
+                    max_output_tokens: self.config.max_output_tokens,
+                    thinking_enabled: self.config.thinking_enabled,
+                    prompt_cache_enabled: self.config.prompt_cache_enabled,
+                    rate_limit: RateLimitPolicy::for_provider(
+                        fb_preset.id,
+                        self.config.prevent_rate_limits,
+                        self.config.resume_on_rate_limit,
+                        self.config.requests_per_minute,
+                    ),
+                });
+            }
+        }
+
+        let effective_mode = self
+            .project_settings
+            .as_ref()
+            .and_then(|p| {
+                let branch = crate::config::project::current_git_branch(&self.cwd);
+                p.mode_for_branch(branch.as_deref()).map(|(m, _)| m)
+            })
+            .unwrap_or(self.config.permission_mode);
+
         let mcp_tools: Vec<McpToolInfo> = self
             .mcp_statuses
             .iter()
             .flat_map(|s| s.tools.iter().cloned())
             .collect();
         let project_trusted = self.config.is_project_trusted(&self.cwd);
+        let effective_context = self.config.effective_context_window(&runtime.model);
+
+        let (mode_tx, mode_rx) = tokio::sync::watch::channel(effective_mode);
+        self.live_mode_tx = Some(mode_tx);
 
         spawn_agent_turn(
             AgentTurnParams {
                 _turn_id: self.current_turn_id,
                 runtime,
+                fallback_runtimes,
                 fast_model: self.config.fast_model.clone(),
                 cwd: self.cwd.clone(),
-                mode: self.config.permission_mode,
+                mode: effective_mode,
+                live_mode: Some(mode_rx),
                 history: self.history.clone(),
                 session_allowed_tools: self.allowed_tools.clone(),
                 cancel,
@@ -1515,414 +1630,16 @@ impl App {
                 scrub_secrets: self.config.scrub_secrets,
                 auto_compact: self.config.auto_compact,
                 auto_compact_threshold: self.config.auto_compact_threshold,
-                context_window: self.config.context_window,
+                context_window: effective_context,
                 max_steps: crate::agent::MAX_AGENT_STEPS,
+                session_token_budget: self.config.session_token_budget,
+                session_tokens_used: self.total_usage.total_tokens(),
+                delegate_token_budget: self.config.delegate_token_budget,
+                allow_outside_cwd: self.config.allow_outside_cwd,
+                skills: self.skills.clone(),
             },
             self.app_tx.clone(),
         );
-    }
-
-    pub fn execute_slash(&mut self, raw: &str) {
-        let mut parts = raw.trim().splitn(2, char::is_whitespace);
-        let cmd = parts.next().unwrap_or("").to_lowercase();
-        let arg = parts.next().unwrap_or("").trim();
-
-        match cmd.as_str() {
-            "/providers" | "/keys" | "/api" => {
-                self.open_providers_modal(None);
-            }
-            "/import" => {
-                let target_path = if !arg.is_empty() {
-                    Some(PathBuf::from(crate::config::import::strip_quotes(arg)))
-                } else {
-                    crate::config::import::find_latest_downloads_config()
-                };
-                match target_path {
-                    Some(path) => {
-                        match crate::config::import::import_hydra_mobile_config(&mut self.config, &path) {
-                            Ok(summary) => {
-                                let _ = self.config.save();
-                                self.provider_modal = ProviderModalState::new(&self.config);
-                                let msg = format!("Imported {} ({})", path.file_name().unwrap_or_default().to_string_lossy(), summary.format_short());
-                                self.log_slash_echo("/import", msg);
-                                self.anim.show_toast(
-                                    format!("Imported {} keys → {}", summary.imported_keys.len(), summary.active_model),
-                                    ToastLevel::Success,
-                                    Duration::from_secs(3),
-                                );
-                            }
-                            Err(e) => {
-                                self.log_slash_echo("/import", format!("Import failed: {e}"));
-                                self.anim.show_toast("Import failed", ToastLevel::Error, Duration::from_secs(3));
-                            }
-                        }
-                    }
-                    None => {
-                        self.log_slash_echo(
-                            "/import",
-                            "Usage: /import \"C:\\path\\to\\hydra-config.json\" (no hydra-config*.json found in Downloads)",
-                        );
-                    }
-                }
-            }
-            "/model" | "/models" => {
-                if !arg.is_empty() {
-                    let pid = self.config.active_provider.clone();
-                    self.config.set_provider_model(&pid, arg.to_string());
-                    let _ = self.config.save();
-                    self.log_slash_echo(raw, format!("Switched model to {arg}"));
-                    self.anim.show_toast(format!("Model → {arg}"), ToastLevel::Success, Duration::from_secs(2));
-                } else {
-                    self.open_model_modal();
-                }
-            }
-            "/config" | "/settings" => {
-                self.config_search.clear();
-                self.config_selected_idx = 0;
-                self.modal = ActiveModal::Config;
-                self.last_slash_opened = Some("/config".into());
-                self.anim.trigger_modal_open();
-            }
-            "/verbosity" | "/v" => {
-                self.config.verbosity = match arg.to_lowercase().as_str() {
-                    "high" | "verbose" | "full" => Verbosity::High,
-                    "med" | "medium" | "summary" => Verbosity::Medium,
-                    "low" | "compact" | "quiet" => Verbosity::Low,
-                    _ => self.config.verbosity.toggle(),
-                };
-                let _ = self.config.save();
-                self.log_slash_echo(
-                    "/verbosity",
-                    format!("Verbosity set to {}", self.config.verbosity.label()),
-                );
-            }
-            "/mode" | "/perm" | "/permissions" => {
-                self.config.permission_mode = match arg.to_lowercase().as_str() {
-                    "ask" => PermissionMode::Ask,
-                    "auto" => PermissionMode::Auto,
-                    "turbo" => PermissionMode::Turbo,
-                    "plan" => PermissionMode::Plan,
-                    _ => self.config.permission_mode.next(),
-                };
-                let _ = self.config.save();
-                self.log_slash_echo(
-                    "/mode",
-                    format!(
-                        "Permission mode → {} ({})",
-                        self.config.permission_mode.label(),
-                        self.config.permission_mode.description()
-                    ),
-                );
-            }
-            "/thinking" => {
-                self.config.thinking_enabled = !self.config.thinking_enabled;
-                let _ = self.config.save();
-                self.log_slash_echo(
-                    "/thinking",
-                    if self.config.thinking_enabled {
-                        "Thinking blocks enabled"
-                    } else {
-                        "Thinking blocks hidden"
-                    },
-                );
-            }
-            "/sessions" | "/resume" | "/history" => {
-                self.sessions_cache = list_sessions();
-                self.sessions_query.clear();
-                self.sessions_selected = 0;
-                self.modal = ActiveModal::Sessions;
-                self.last_slash_opened = Some("/sessions".into());
-                self.anim.trigger_modal_open();
-            }
-            "/diff" | "/changes" => {
-                self.diff_selected = self.snapshots.len().saturating_sub(1);
-                self.modal = ActiveModal::Diff;
-                self.last_slash_opened = Some("/diff".into());
-                self.anim.trigger_modal_open();
-            }
-            "/undo" | "/revert" => {
-                if let Some(idx) = self.snapshots.iter().rposition(|s| !s.reverted) {
-                    self.undo_snapshot_at(idx);
-                } else {
-                    self.log_slash_echo("/undo", "No unreverted edits to undo.");
-                }
-            }
-            "/tasks" | "/jobs" => {
-                self.tasks_selected = self.shell_tasks.len().saturating_sub(1);
-                self.modal = ActiveModal::Tasks;
-                self.last_slash_opened = Some("/tasks".into());
-                self.anim.trigger_modal_open();
-            }
-            "/context" | "/ctx" => {
-                self.modal = ActiveModal::Context;
-                self.last_slash_opened = Some("/context".into());
-                self.anim.trigger_modal_open();
-            }
-            "/palette" | "/cmd" => {
-                self.open_palette_modal();
-            }
-            "/usage" | "/quota" => {
-                self.modal = ActiveModal::Usage;
-                self.last_slash_opened = Some("/usage".into());
-                self.anim.trigger_modal_open();
-            }
-            "/commit" => {
-                self.open_commit_modal();
-            }
-            "/plan" => {
-                if arg.is_empty() {
-                    self.modal = ActiveModal::Plan;
-                    self.last_slash_opened = Some("/plan".into());
-                    self.anim.trigger_modal_open();
-                } else {
-                    self.config.permission_mode = PermissionMode::Plan;
-                    self.awaiting_plan_capture = true;
-                    self.plan_steps.clear();
-                    let plan_prompt = format!(
-                        "Create a concise numbered implementation checklist (3-8 short steps, formatted as `1. Step...`) for this goal without editing any files:\n\n{arg}"
-                    );
-                    self.send_programmatic_prompt(plan_prompt);
-                }
-            }
-            "/fork" | "/branch" => {
-                self.fork_current_session(None);
-            }
-            "/rewind" | "/checkpoint" => {
-                self.rewind_selected = self.checkpoints.len().saturating_sub(1);
-                self.modal = ActiveModal::Rewind;
-                self.last_slash_opened = Some("/rewind".into());
-                self.anim.trigger_modal_open();
-            }
-            "/mcp" => {
-                self.modal = ActiveModal::Mcp;
-                self.last_slash_opened = Some("/mcp".into());
-                self.anim.trigger_modal_open();
-                self.trigger_mcp_probe();
-            }
-            "/verify" => {
-                if !arg.is_empty() {
-                    self.config.verify_command = Some(arg.to_string());
-                    self.config.verify_enabled = true;
-                    let _ = self.config.save();
-                    self.log_slash_echo("/verify", format!("Enabled auto-verify: `{arg}`"));
-                } else {
-                    self.config.verify_enabled = !self.config.verify_enabled;
-                    let _ = self.config.save();
-                    let cmd = self.detect_verify_command().unwrap_or_else(|| "none detected".into());
-                    self.log_slash_echo(
-                        "/verify",
-                        if self.config.verify_enabled {
-                            format!("Auto-verify ON ({cmd})")
-                        } else {
-                            "Auto-verify OFF".to_string()
-                        },
-                    );
-                }
-            }
-            "/export" => {
-                let fmt = if arg.is_empty() { "md" } else { arg };
-                match export_session(
-                    &self.cwd,
-                    &self.session_id,
-                    &self.active_model(),
-                    &self.transcript,
-                    fmt,
-                ) {
-                    Ok(path) => {
-                        self.log_slash_echo("/export", format!("Exported → {}", path.display()));
-                        self.anim.show_toast("Exported session", ToastLevel::Success, Duration::from_secs(2));
-                    }
-                    Err(e) => {
-                        self.log_slash_echo("/export", format!("Export failed: {e}"));
-                    }
-                }
-            }
-            "/split" | "/pane" => {
-                self.split_pane = match arg.to_lowercase().as_str() {
-                    "diff" => SplitPaneMode::Diff,
-                    "tasks" => SplitPaneMode::Tasks,
-                    "context" | "ctx" => SplitPaneMode::Context,
-                    "off" | "close" | "none" => SplitPaneMode::Off,
-                    _ => self.split_pane.next(),
-                };
-                self.log_slash_echo("/split", format!("Side pane → {}", self.split_pane.label()));
-            }
-            "/init" => {
-                let target = self.cwd.join("HYDRA.md");
-                let content = generate_hydra_md(&self.cwd);
-                match std::fs::write(&target, &content) {
-                    Ok(()) => {
-                        self.project_memory = load_project_memory(&self.cwd);
-                        self.log_slash_echo("/init", format!("Created {}", target.display()));
-                        self.anim.show_toast("Generated HYDRA.md", ToastLevel::Success, Duration::from_secs(2));
-                    }
-                    Err(e) => {
-                        self.log_slash_echo("/init", format!("Failed: {e}"));
-                    }
-                }
-            }
-            "/btw" | "/side" => {
-                if arg.is_empty() {
-                    self.log_slash_echo("/btw", "Usage: /btw <quick side question>");
-                } else {
-                    let preset = self.active_provider_preset();
-                    let (api_key, _) = resolve_key(&self.config, preset.id);
-                    if preset.requires_key && api_key.is_none() {
-                        self.open_providers_modal(Some("Add an API key first.".into()));
-                    } else {
-                        let model = self
-                            .config
-                            .fast_model
-                            .clone()
-                            .unwrap_or_else(|| self.active_model());
-                        self.btw = Some(BtwState {
-                            question: arg.to_string(),
-                            answer: String::new(),
-                            loading: true,
-                            error: false,
-                        });
-                        let runtime = ProviderRuntime {
-                            provider_id: preset.id.to_string(),
-                            api_style: preset.api_style,
-                            base_url: self.config.effective_base_url(preset.id),
-                            api_key,
-                            model,
-                            max_output_tokens: 512,
-                            thinking_enabled: false,
-                            rate_limit: RateLimitPolicy::for_provider(
-                                preset.id,
-                                self.config.prevent_rate_limits,
-                                self.config.resume_on_rate_limit,
-                                self.config.requests_per_minute,
-                            ),
-                        };
-                        spawn_btw_query(runtime, arg.to_string(), self.app_tx.clone());
-                    }
-                }
-            }
-            "/clear" | "/new" | "/reset" => {
-                self.cancel_turn();
-                self.transcript.clear();
-                self.history.clear();
-                self.snapshots.clear();
-                self.session_id = new_session_id();
-                self.session_title.clear();
-                self.total_usage = Usage::default();
-                self.last_turn_usage = Usage::default();
-                self.context_tokens = 0;
-                self.scroll_from_bottom = 0;
-                self.view = ViewMode::Startup;
-                self.anim.show_toast("Cleared conversation", ToastLevel::Info, Duration::from_secs(2));
-            }
-            "/compact" => {
-                let (compacted, before, after) = compact_history(&self.history, DEFAULT_KEEP_TAIL);
-                if after >= before {
-                    self.log_slash_echo("/compact", "Nothing to compact yet.");
-                } else {
-                    self.history = compacted;
-                    self.context_tokens = after;
-                    self.log_slash_echo(
-                        "/compact",
-                        format!("Compacted context: {before} → {after} est. tokens"),
-                    );
-                }
-            }
-            "/copy" | "/cp" => {
-                let lower_arg = arg.to_lowercase();
-                if lower_arg == "code" || lower_arg.starts_with("code ") {
-                    let idx_1based: usize = lower_arg
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
-                    self.copy_last_code_block(idx_1based);
-                } else if let Ok(idx_1based) = lower_arg.parse::<usize>() {
-                    self.copy_last_code_block(idx_1based);
-                } else {
-                    self.copy_last_assistant();
-                }
-            }
-            "/edit" => {
-                self.edit_last_prompt();
-            }
-            "/trust" => {
-                self.config.trust_project(&self.cwd);
-                let _ = self.config.save();
-                self.project_settings = ProjectSettings::load(&self.cwd);
-                self.log_slash_echo(
-                    "/trust",
-                    format!("Trusted workspace {} for .hydra/settings.toml hooks", self.cwd.display()),
-                );
-                self.anim.show_toast("Workspace trusted", ToastLevel::Success, Duration::from_secs(2));
-            }
-            "/cwd" | "/cd" => {
-                if arg.is_empty() {
-                    self.log_slash_echo("/cd", self.cwd.display().to_string());
-                } else {
-                    let target = crate::tui::file_index::expand_cd_path(&self.cwd, arg);
-                    let canonical = std::fs::canonicalize(&target).unwrap_or(target);
-                    if canonical.is_dir() {
-                        // Strip Windows verbatim prefix `\\?\` for clean display
-                        let clean_str = canonical.to_string_lossy();
-                        let clean_path = if let Some(stripped) = clean_str.strip_prefix(r"\\?\") {
-                            PathBuf::from(stripped)
-                        } else {
-                            canonical
-                        };
-                        self.cwd = clean_path;
-                        self.file_index = crate::tui::file_index::scan_workspace_files(&self.cwd);
-                        self.project_memory = load_project_memory(&self.cwd);
-                        self.custom_commands = load_custom_commands(&self.cwd);
-                        self.project_settings = ProjectSettings::load(&self.cwd);
-                        let mem_note = self
-                            .project_memory
-                            .as_ref()
-                            .map(|m| format!(" (loaded {})", m.file_name))
-                            .unwrap_or_default();
-                        self.log_slash_echo(raw, format!("Workspace → {}{mem_note}", self.cwd.display()));
-                        self.anim.show_toast(
-                            format!("cd → {}", self.cwd.display()),
-                            ToastLevel::Success,
-                            Duration::from_secs(2),
-                        );
-                    } else {
-                        self.log_slash_echo(raw, format!("Not a directory: {}", canonical.display()));
-                    }
-                }
-            }
-            "/status" | "/stats" => {
-                let p = self.active_provider_preset();
-                let src = self.active_key_status().badge();
-                let note = format!(
-                    "{} · {} · key:{src} · mode:{} · verbosity:{} · config:{}",
-                    p.display_name,
-                    self.active_model(),
-                    self.config.permission_mode.label(),
-                    self.config.verbosity.label(),
-                    config_path().display()
-                );
-                self.log_slash_echo("/status", note);
-            }
-            "/help" | "/?" => {
-                self.modal = ActiveModal::Help;
-                self.last_slash_opened = Some("/help".into());
-                self.anim.trigger_modal_open();
-            }
-            "/exit" | "/quit" | "/q" => {
-                self.cancel_turn();
-                self.should_quit = true;
-            }
-            other => {
-                // Check custom `.hydra/commands/*.md` prompt templates
-                if let Some(custom) = self.custom_commands.iter().find(|c| c.name == other).cloned() {
-                    let expanded = interpolate_template(&custom.template, arg, &self.cwd);
-                    self.log_slash_echo(other, format!("Running {} template", custom.source_label));
-                    self.send_programmatic_prompt(expanded);
-                } else {
-                    self.log_slash_echo(other, "Unknown command. Type /help for available commands.");
-                }
-            }
-        }
     }
 
     pub fn open_providers_modal(&mut self, notice: Option<String>) {
@@ -1963,8 +1680,7 @@ impl App {
         self.model_modal.query.clear();
         self.model_modal.models = models;
         self.model_modal.selected_idx = self
-            .model_modal
-            .models
+            .filtered_model_modal()
             .iter()
             .position(|m| *m == self.active_model())
             .unwrap_or(0);
@@ -1972,8 +1688,9 @@ impl App {
         self.last_slash_opened = Some("/model".into());
         self.anim.trigger_modal_open();
 
-        // Automatically fetch live /models list if not cached yet for this provider
-        if cached.is_none() && !self.model_modal.fetching {
+        // Always refresh live /models in the background (stale-while-revalidate)
+        // so newly released API models appear immediately on every open.
+        if !self.model_modal.fetching {
             self.trigger_fetch_models(true);
         }
     }
@@ -2105,7 +1822,82 @@ impl App {
         if let Some(token) = self.cancel_token.take() {
             token.cancel();
         }
+        self.live_mode_tx = None;
         self.is_working = false;
+    }
+
+    /// Captures any in-progress streamed assistant text into `history` when the last
+    /// message expects an assistant reply (keeping API message ordering valid on resume).
+    pub fn sync_partial_assistant_to_history(&mut self) {
+        let Some(partial) = self.transcript.iter().rev().find_map(|i| match &i.kind {
+            TranscriptKind::AssistantText { text, streaming }
+                if *streaming && !text.trim().is_empty() =>
+            {
+                Some(text.trim_end().to_string())
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let expects_assistant = matches!(
+            self.history.last().map(|m| &m.role),
+            Some(crate::agent::message::Role::User | crate::agent::message::Role::Tool)
+        );
+        if expects_assistant {
+            self.history
+                .push(ChatMessage::assistant(partial, Vec::new()));
+        }
+    }
+
+    /// Finalizes active streaming/tool blocks, preserves partial context, and persists.
+    pub fn finish_interrupted_turn_and_persist(&mut self) {
+        let was_working = self.is_working;
+        if let Some(req) = self.pending_permission.take() {
+            let _ = req.respond_to.send(PermissionDecision::Deny);
+        }
+        if let Some(token) = self.cancel_token.take() {
+            token.cancel();
+        }
+        self.sync_partial_assistant_to_history();
+        self.finish_streaming_blocks();
+        self.is_working = false;
+        self.exit_deadline = None;
+        if was_working && !self.history.is_empty() {
+            self.push_item(TranscriptKind::Notice {
+                level: NoticeLevel::Warn,
+                text: "Exited while running — saved progress up to this point.".into(),
+            });
+        }
+        self.persist_current_session();
+    }
+
+    /// Requests a graceful exit: if a turn is running, cancels it and waits briefly
+    /// for `TurnFinished` to flush the latest tool/assistant history before quitting.
+    /// Calling it a second time while exiting forces immediate save-and-exit.
+    pub fn request_exit(&mut self) {
+        if self.exit_requested {
+            self.finish_interrupted_turn_and_persist();
+            self.should_quit = true;
+            return;
+        }
+        if !self.is_working || self.cancel_token.is_none() {
+            self.finish_interrupted_turn_and_persist();
+            self.should_quit = true;
+            return;
+        }
+        self.exit_requested = true;
+        self.exit_deadline = Some(Instant::now() + Duration::from_secs(3));
+        if let Some(req) = self.pending_permission.take() {
+            let _ = req.respond_to.send(PermissionDecision::Deny);
+        }
+        if let Some(token) = self.cancel_token.take() {
+            token.cancel();
+        }
+        self.anim.show_toast(
+            "Cancelling active task and saving session before exit…",
+            ToastLevel::Warn,
+            Duration::from_secs(3),
+        );
     }
 
     pub fn toggle_expand_all_or_latest(&mut self) {
@@ -2144,452 +1936,50 @@ impl App {
         );
     }
 
+    /// Propagates the current permission mode to any running agent turn and immediately
+    /// resolves an in-flight permission prompt when the new mode allows or forbids it.
+    pub fn sync_live_permission_mode(&mut self) {
+        let mode = self.config.permission_mode;
+        if let Some(ref tx) = self.live_mode_tx {
+            let _ = tx.send(mode);
+        }
+        if let Some(ref req) = self.pending_permission {
+            let mutating = crate::agent::tools::is_mutating_tool(&req.tool_name);
+            let decision = match mode {
+                PermissionMode::Turbo => Some(PermissionDecision::AllowOnce),
+                PermissionMode::Auto => {
+                    if req.tool_name == "Bash" && crate::agent::tools::is_dangerous_command(&req.preview) {
+                        None
+                    } else {
+                        Some(PermissionDecision::AllowOnce)
+                    }
+                }
+                PermissionMode::Plan if mutating => Some(PermissionDecision::Deny),
+                _ => None,
+            };
+            if let Some(d) = decision {
+                if let Some(req) = self.pending_permission.take() {
+                    let _ = req.respond_to.send(d);
+                }
+            }
+        }
+    }
+
     pub fn cycle_permission_mode(&mut self) {
         self.config.permission_mode = self.config.permission_mode.next();
         let _ = self.config.save();
+        self.sync_live_permission_mode();
         let level = if self.config.permission_mode == PermissionMode::Turbo {
             ToastLevel::Warn
         } else {
             ToastLevel::Info
         };
+        let suffix = if self.is_working { " (applied live)" } else { "" };
         self.anim.show_toast(
-            format!("Mode → {}", self.config.permission_mode.label()),
+            format!("Mode → {}{suffix}", self.config.permission_mode.label()),
             level,
             Duration::from_millis(1500),
         );
-    }
-
-    pub fn handle_agent_event(&mut self, event: AgentEvent) {
-        match event {
-            AgentEvent::TurnStarted => {
-                self.is_working = true;
-            }
-            AgentEvent::ThinkingDelta { text } => {
-                if self.first_token_at.is_none() {
-                    self.first_token_at = Some(Instant::now());
-                }
-                self.streamed_chars += text.len();
-                if let Some(last) = self.transcript.last_mut() {
-                    if let TranscriptKind::Thinking {
-                        text: existing,
-                        done: false,
-                        ..
-                    } = &mut last.kind
-                    {
-                        existing.push_str(&text);
-                        last.touch();
-                        return;
-                    }
-                }
-                self.push_item(TranscriptKind::Thinking {
-                    text,
-                    started_at: Instant::now(),
-                    elapsed: None,
-                    tokens: 0,
-                    expanded: true,
-                    done: false,
-                });
-            }
-            AgentEvent::ThinkingDone { elapsed, tokens } => {
-                for item in self.transcript.iter_mut().rev() {
-                    if let TranscriptKind::Thinking {
-                        elapsed: el,
-                        tokens: tok,
-                        done,
-                        ..
-                    } = &mut item.kind
-                    {
-                        if !*done {
-                            *el = Some(elapsed);
-                            *tok = tokens;
-                            *done = true;
-                            item.touch();
-                            break;
-                        }
-                    }
-                }
-            }
-            AgentEvent::TextDelta { text } => {
-                if self.first_token_at.is_none() {
-                    self.first_token_at = Some(Instant::now());
-                }
-                self.streamed_chars += text.len();
-                if let Some(last) = self.transcript.last_mut() {
-                    if let TranscriptKind::AssistantText {
-                        text: existing,
-                        streaming: true,
-                    } = &mut last.kind
-                    {
-                        existing.push_str(&text);
-                        last.touch();
-                        return;
-                    }
-                }
-                self.push_item(TranscriptKind::AssistantText {
-                    text,
-                    streaming: true,
-                });
-            }
-            AgentEvent::ToolStarted {
-                call_id,
-                tool_name,
-                args_preview,
-                args_raw,
-            } => {
-                // Close any currently streaming assistant text block
-                if let Some(last) = self.transcript.last_mut() {
-                    if let TranscriptKind::AssistantText { streaming, .. } = &mut last.kind {
-                        if *streaming {
-                            *streaming = false;
-                            last.touch();
-                        }
-                    }
-                }
-
-                if tool_name == "Bash" {
-                    self.shell_tasks.push(ShellTaskEntry {
-                        call_id: call_id.clone(),
-                        command: args_preview.clone(),
-                        started_label: current_timestamp(),
-                        started_at: Instant::now(),
-                        elapsed: None,
-                        running: true,
-                        success: false,
-                        lines: Vec::new(),
-                    });
-                }
-
-                let entry = ToolCallEntry {
-                    call_id,
-                    tool_name,
-                    args_preview,
-                    args_raw,
-                    status: ToolStatus::Running,
-                    output: String::new(),
-                    diff: None,
-                    started_at: Instant::now(),
-                    elapsed: None,
-                };
-
-                if let Some(last) = self.transcript.last_mut() {
-                    if let TranscriptKind::ToolGroup { calls, .. } = &mut last.kind {
-                        calls.push(entry);
-                        last.touch();
-                        return;
-                    }
-                }
-
-                self.push_item(TranscriptKind::ToolGroup {
-                    calls: vec![entry],
-                    expanded: self.tools_expanded_default,
-                });
-            }
-            AgentEvent::ToolOutputLine { call_id, line } => {
-                if let Some(t) = self.shell_tasks.iter_mut().rev().find(|t| t.call_id == call_id) {
-                    if t.lines.len() >= 500 {
-                        t.lines.remove(0);
-                    }
-                    t.lines.push(line);
-                }
-            }
-            AgentEvent::SnapshotCreated(snap) => {
-                self.turn_edited_files = true;
-                self.snapshots.push(snap);
-            }
-            AgentEvent::ToolFinished {
-                call_id,
-                status,
-                output,
-                diff,
-                elapsed,
-            } => {
-                if let Some(t) = self.shell_tasks.iter_mut().rev().find(|t| t.call_id == call_id) {
-                    t.running = false;
-                    t.success = status == ToolStatus::Success;
-                    t.elapsed = Some(elapsed);
-                    if !t.success {
-                        self.last_failed_bash_output = Some(output.clone());
-                    }
-                }
-                for item in self.transcript.iter_mut().rev() {
-                    if let TranscriptKind::ToolGroup { calls, .. } = &mut item.kind {
-                        if let Some(c) = calls.iter_mut().find(|c| c.call_id == call_id) {
-                            c.status = status;
-                            c.output = output;
-                            c.diff = diff;
-                            c.elapsed = Some(elapsed);
-                            item.touch();
-                            break;
-                        }
-                    }
-                }
-            }
-            AgentEvent::UsageUpdate { usage } => {
-                self.total_usage.add_assign(usage);
-                self.last_turn_usage.add_assign(usage);
-                if usage.input_tokens > 0 {
-                    self.context_tokens = usage.input_tokens + usage.output_tokens;
-                }
-            }
-            AgentEvent::RateLimitWait { wait_ms } => {
-                let msg = rate_limit_notice(wait_ms);
-                self.transcript.retain(|item| !matches!(&item.kind, TranscriptKind::Notice { text, .. } if is_rate_limit_notice(text)));
-                self.push_item(TranscriptKind::Notice {
-                    level: NoticeLevel::Warn,
-                    text: msg.clone(),
-                });
-                self.anim.show_toast(msg, ToastLevel::Warn, Duration::from_millis(wait_ms.min(5000)));
-            }
-            AgentEvent::RateLimitCleared => {
-                self.transcript.retain(|item| !matches!(&item.kind, TranscriptKind::Notice { text, .. } if is_rate_limit_notice(text)));
-            }
-            AgentEvent::Compacted { before, after, auto } => {
-                let label = if auto { "Auto-compacted" } else { "Compacted" };
-                let msg = format!("{label} context: {before} → {after} est. tokens");
-                self.push_item(TranscriptKind::Notice {
-                    level: NoticeLevel::Info,
-                    text: msg.clone(),
-                });
-                self.anim.show_toast(msg, ToastLevel::Info, Duration::from_secs(2));
-            }
-            AgentEvent::SecretsScrubbed { count } => {
-                self.anim.show_toast(
-                    format!("Redacted {count} secret(s) before sending to LLM"),
-                    ToastLevel::Warn,
-                    Duration::from_secs(2),
-                );
-            }
-            AgentEvent::PermissionNeeded(req) => {
-                self.pending_permission = Some(req);
-            }
-            AgentEvent::TurnFinished {
-                cancelled,
-                history,
-                allowed_tools,
-                ..
-            } => {
-                let total_elapsed = self.turn_started_at.take().map(|s| s.elapsed());
-                let gen_elapsed = self.first_token_at.take().map(|s| s.elapsed());
-                self.history = history;
-                self.allowed_tools = allowed_tools;
-                self.finish_streaming_blocks();
-                self.is_working = false;
-                self.cancel_token = None;
-                self.pending_permission = None;
-                if self.context_tokens == 0 {
-                    self.context_tokens = estimate_context_tokens(&self.history);
-                }
-                if cancelled {
-                    self.push_item(TranscriptKind::Notice {
-                        level: NoticeLevel::Warn,
-                        text: "Turn cancelled.".into(),
-                    });
-                } else {
-                    if !self.last_turn_usage.is_zero() || total_elapsed.is_some() {
-                        let out_tok = self.last_turn_usage.output_tokens + self.last_turn_usage.thinking_tokens;
-                        let effective_out = if out_tok > 0 {
-                            out_tok
-                        } else {
-                            estimate_tokens_from_chars(self.streamed_chars)
-                        };
-                        let tok_per_sec = gen_elapsed.or(total_elapsed).and_then(|d| {
-                            let s = d.as_secs_f32();
-                            if s >= 0.05 && effective_out > 0 {
-                                Some(effective_out as f32 / s)
-                            } else {
-                                None
-                            }
-                        });
-                        self.session_requests += 1;
-                        self.usage_store.record(&self.active_model(), self.last_turn_usage);
-                        self.push_item(TranscriptKind::UsageSummary {
-                            usage: self.last_turn_usage,
-                            elapsed: total_elapsed,
-                            tok_per_sec,
-                            timestamp: current_timestamp(),
-                        });
-                    }
-                    if self.awaiting_plan_capture {
-                        self.awaiting_plan_capture = false;
-                        if let Some(last_text) = self.transcript.iter().rev().find_map(|i| match &i.kind {
-                            TranscriptKind::AssistantText { text, .. } => Some(text.clone()),
-                            _ => None,
-                        }) {
-                            let mut steps = Vec::new();
-                            for line in last_text.lines() {
-                                let t = line.trim();
-                                if let Some((num, rest)) = t.split_once(". ") {
-                                    if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-                                        steps.push((rest.trim().to_string(), false));
-                                    }
-                                }
-                            }
-                            if !steps.is_empty() {
-                                self.plan_steps = steps;
-                                self.modal = ActiveModal::Plan;
-                                self.anim.trigger_modal_open();
-                            }
-                        }
-                    }
-                    self.anim.flash_mood(MascotMood::Happy, Duration::from_millis(1200));
-                    self.persist_current_session();
-                    if self.config.verify_enabled && self.turn_edited_files && self.verify_retries < 3 {
-                        if let Some(cmd) = self.detect_verify_command() {
-                            self.verify_retries += 1;
-                            self.turn_edited_files = false;
-                            self.anim.show_toast(
-                                format!("Auto-verify: {cmd}"),
-                                ToastLevel::Info,
-                                Duration::from_secs(2),
-                            );
-                            self.spawn_verify_check(cmd);
-                        }
-                    } else if !self.turn_edited_files {
-                        self.verify_retries = 0;
-                    }
-                }
-                self.streamed_chars = 0;
-                if !cancelled && !self.is_working {
-                    if let Some((q_text, q_imgs)) = self.queued_messages.pop_front() {
-                        self.pending_images = q_imgs;
-                        self.composer.text = q_text;
-                        self.composer.cursor = self.composer.text.len();
-                        self.submit_composer();
-                    }
-                }
-            }
-            AgentEvent::BtwDelta { text } => {
-                if let Some(ref mut btw) = self.btw {
-                    btw.answer.push_str(&text);
-                }
-            }
-            AgentEvent::BtwDone => {
-                if let Some(ref mut btw) = self.btw {
-                    btw.loading = false;
-                }
-            }
-            AgentEvent::BtwError { message } => {
-                if let Some(ref mut btw) = self.btw {
-                    btw.loading = false;
-                    btw.error = true;
-                    btw.answer = message;
-                }
-            }
-            AgentEvent::TurnError {
-                message,
-                history,
-                allowed_tools,
-                ..
-            } => {
-                self.history = history;
-                self.allowed_tools = allowed_tools;
-                self.finish_streaming_blocks();
-                self.is_working = false;
-                self.cancel_token = None;
-                self.pending_permission = None;
-                self.push_item(TranscriptKind::Notice {
-                    level: NoticeLevel::Error,
-                    text: message,
-                });
-                self.anim.flash_mood(MascotMood::Error, Duration::from_millis(1800));
-            }
-        }
-    }
-
-    pub fn handle_provider_event(&mut self, event: ProviderEvent) {
-        match event {
-            ProviderEvent::ModelsFetched {
-                provider_id,
-                result,
-            } => {
-                self.provider_modal.fetching_models = false;
-                self.model_modal.fetching = false;
-                match result {
-                    Ok(models) => {
-                        let count = models.len();
-                        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-                        self.provider_modal
-                            .fetched_models
-                            .insert(provider_id.clone(), models);
-                        if provider_id == self.provider_modal.current_preset().id {
-                            self.provider_modal.model_picker_open = !ids.is_empty();
-                            self.provider_modal.model_picker_idx = 0;
-                            self.provider_modal.status_line =
-                                Some((format!("Loaded {count} models. ↑/↓ Enter to pick."), true));
-                        }
-                        if provider_id == self.config.active_provider && !ids.is_empty() {
-                            let active = self.active_model();
-                            self.model_modal.models = ids;
-                            self.model_modal.selected_idx = self
-                                .model_modal
-                                .models
-                                .iter()
-                                .position(|m| *m == active)
-                                .unwrap_or(0);
-                        }
-                    }
-                    Err(e) => {
-                        self.provider_modal.status_line =
-                            Some((format!("Model fetch failed: {e}"), false));
-                        self.anim.show_toast(
-                            format!("Fetch failed: {e}"),
-                            ToastLevel::Error,
-                            Duration::from_secs(3),
-                        );
-                    }
-                }
-            }
-            ProviderEvent::TestFinished {
-                provider_id,
-                result,
-            } => {
-                if provider_id != self.provider_modal.current_preset().id {
-                    return;
-                }
-                match result {
-                    Ok(d) => {
-                        let ms = d.as_millis();
-                        self.provider_modal.test_state = ProviderTestState::Ok(d);
-                        self.provider_modal.status_line =
-                            Some((format!("Connection OK ({ms}ms). Press Enter to save."), true));
-                    }
-                    Err(e) => {
-                        self.provider_modal.test_state = ProviderTestState::Failed;
-                        self.provider_modal.status_line = Some((format!("Test failed: {e}"), false));
-                    }
-                }
-            }
-        }
-    }
-
-    fn finish_streaming_blocks(&mut self) {
-        for item in &mut self.transcript {
-            match &mut item.kind {
-                TranscriptKind::AssistantText { streaming, .. } if *streaming => {
-                    *streaming = false;
-                    item.touch();
-                }
-                TranscriptKind::Thinking { done, started_at, elapsed, .. } if !*done => {
-                    *elapsed = Some(started_at.elapsed());
-                    *done = true;
-                    item.touch();
-                }
-                TranscriptKind::ToolGroup { calls, .. } => {
-                    let mut touched = false;
-                    for c in calls {
-                        if c.status == ToolStatus::Running {
-                            c.status = ToolStatus::Error;
-                            c.elapsed = Some(c.started_at.elapsed());
-                            touched = true;
-                        }
-                    }
-                    if touched {
-                        item.touch();
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 
     pub fn respond_permission(&mut self, decision: PermissionDecision) {
@@ -2603,14 +1993,363 @@ impl App {
 
     pub fn filtered_model_modal(&self) -> Vec<String> {
         let q = self.model_modal.query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.model_modal.models.clone();
-        }
-        self.model_modal
+        let pid = &self.config.active_provider;
+        let mut models: Vec<String> = self
+            .model_modal
             .models
             .iter()
-            .filter(|m| m.to_lowercase().contains(&q))
+            .filter(|m| {
+                let keep_for_probe = self.model_modal.testing
+                    && (self.model_modal.probing_models.contains(*m)
+                        || self.model_modal.probe_results.contains_key(*m));
+                if !self.model_modal.show_hidden
+                    && !keep_for_probe
+                    && self.config.is_model_hidden(pid, m)
+                {
+                    return false;
+                }
+                q.is_empty() || m.to_lowercase().contains(&q)
+            })
             .cloned()
-            .collect()
+            .collect();
+        let has_vendor_prefix = models.iter().any(|m| m.contains('/'));
+        if has_vendor_prefix {
+            models.sort_by(|a, b| {
+                let (ga, ma) = split_model_vendor(a);
+                let (gb, mb) = split_model_vendor(b);
+                // Put unprefixed ("other") models last.
+                (ga == "other", ga.to_lowercase(), ma.to_lowercase())
+                    .cmp(&(gb == "other", gb.to_lowercase(), mb.to_lowercase()))
+            });
+        }
+        models
+    }
+
+    pub fn cancel_model_probe(&mut self) {
+        if let Some(tok) = self.model_modal.probe_cancel.take() {
+            tok.cancel();
+        }
+        self.model_modal.testing = false;
+        self.model_modal.probing_models.clear();
+        let _ = self.config.save();
+    }
+
+    pub fn toggle_show_hidden_models(&mut self) {
+        self.model_modal.show_hidden = !self.model_modal.show_hidden;
+        self.model_modal.selected_idx = 0;
+        let hidden_n = self.config.hidden_models_count(&self.config.active_provider);
+        let msg = if self.model_modal.show_hidden {
+            format!("Showing {hidden_n} hidden model(s)")
+        } else {
+            format!("Hiding {hidden_n} failing model(s)")
+        };
+        self.anim.show_toast(msg, ToastLevel::Info, Duration::from_secs(2));
+    }
+
+    pub fn unhide_all_models(&mut self) {
+        let pid = self.config.active_provider.clone();
+        let count = self.config.hidden_models_count(&pid);
+        self.config.clear_hidden_models(&pid);
+        let _ = self.config.save();
+        self.model_modal.show_hidden = false;
+        self.model_modal.selected_idx = 0;
+        self.anim.show_toast(
+            format!("Restored {count} hidden model(s)"),
+            ToastLevel::Success,
+            Duration::from_secs(2),
+        );
+    }
+
+    /// Pings every model listed for the active provider in parallel (bounded concurrency),
+    /// expecting a real reply. Broken models are automatically hidden (toggle with `Ctrl+H`).
+    pub fn trigger_test_all_models(&mut self) {
+        if self.model_modal.testing {
+            self.cancel_model_probe();
+            self.anim.show_toast("Model test cancelled", ToastLevel::Info, Duration::from_secs(2));
+            return;
+        }
+        let preset = self.active_provider_preset();
+        let (api_key, _) = resolve_key(&self.config, preset.id);
+        if preset.requires_key && api_key.is_none() {
+            self.anim.show_toast(
+                "Configure an API key in /providers first",
+                ToastLevel::Warn,
+                Duration::from_secs(3),
+            );
+            return;
+        }
+        let models = self.filtered_model_modal();
+        if models.is_empty() {
+            self.anim.show_toast("No models to test", ToastLevel::Info, Duration::from_secs(2));
+            return;
+        }
+
+        let pid = preset.id.to_string();
+        let base_url = self.config.effective_base_url(preset.id);
+        let api_style = preset.api_style;
+        let cancel = CancellationToken::new();
+        self.model_modal.testing = true;
+        self.model_modal.probe_done = 0;
+        self.model_modal.probe_total = models.len();
+        self.model_modal.probe_results.clear();
+        self.model_modal.probing_models.clear();
+        self.model_modal.probe_cancel = Some(cancel.clone());
+
+        self.anim.show_toast(
+            format!("Testing {} model(s) (20s timeout)… (Ctrl+T to cancel)", models.len()),
+            ToastLevel::Info,
+            Duration::from_secs(3),
+        );
+
+        let tx = self.app_tx.clone();
+        tokio::spawn(async move {
+            use std::sync::Arc;
+            use tokio::sync::Semaphore;
+
+            let client = build_http_client();
+            let sem = Arc::new(Semaphore::new(4));
+            let mut handles = Vec::with_capacity(models.len());
+
+            for model in models {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let sem_c = Arc::clone(&sem);
+                let client_c = client.clone();
+                let pid_c = pid.clone();
+                let base_c = base_url.clone();
+                let key_c = api_key.clone();
+                let cancel_c = cancel.clone();
+                let tx_c = tx.clone();
+
+                handles.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem_c.acquire_owned().await else {
+                        return (0usize, 0usize, 0usize);
+                    };
+                    if cancel_c.is_cancelled() {
+                        return (0, 0, 0);
+                    }
+                    let _ = tx_c.send(AppEvent::Provider(ProviderEvent::ModelProbeStarted {
+                        provider_id: pid_c.clone(),
+                        model: model.clone(),
+                    }));
+                    let rt = ProviderRuntime {
+                        provider_id: pid_c.clone(),
+                        api_style,
+                        base_url: base_c,
+                        api_key: key_c,
+                        model: model.clone(),
+                        max_output_tokens: 128,
+                        thinking_enabled: false,
+                        prompt_cache_enabled: false,
+                        rate_limit: RateLimitPolicy::for_provider(&pid_c, false, false, 0),
+                    };
+                    let res = crate::agent::llm::probe_model_reply(
+                        &client_c,
+                        &rt,
+                        Duration::from_secs(20),
+                        cancel_c.clone(),
+                    )
+                    .await;
+                    if cancel_c.is_cancelled() {
+                        return (0, 0, 0);
+                    }
+                    let counts = match &res {
+                        crate::events::ModelProbeResult::Ok(_) => (1, 0, 0),
+                        crate::events::ModelProbeResult::Failed(_) => (0, 1, 0),
+                        crate::events::ModelProbeResult::RateLimited(_) => (0, 0, 1),
+                    };
+                    let _ = tx_c.send(AppEvent::Provider(ProviderEvent::ModelProbeResult {
+                        provider_id: pid_c,
+                        model,
+                        result: res,
+                    }));
+                    counts
+                }));
+            }
+
+            let mut ok_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut rate_limited_count = 0usize;
+            for h in handles {
+                if let Ok((o, f, r)) = h.await {
+                    ok_count += o;
+                    failed_count += f;
+                    rate_limited_count += r;
+                }
+            }
+            if !cancel.is_cancelled() {
+                let _ = tx.send(AppEvent::Provider(ProviderEvent::ModelProbeFinished {
+                    provider_id: pid,
+                    ok_count,
+                    failed_count,
+                    rate_limited_count,
+                }));
+            }
+        });
+    }
+
+    pub fn open_find_modal(&mut self) {
+        self.find_query.clear();
+        self.find_selected = 0;
+        self.modal = ActiveModal::Find;
+        self.last_slash_opened = Some("/find".into());
+        self.anim.trigger_modal_open();
+    }
+
+    pub fn find_matches(&self) -> Vec<(u64, &'static str, String)> {
+        let q = self.find_query.trim().to_lowercase();
+        let mut out = Vec::new();
+        for item in &self.transcript {
+            let (badge, text, is_prompt) = match &item.kind {
+                TranscriptKind::UserPrompt { text, .. } => ("USER", text.as_str(), true),
+                TranscriptKind::AssistantText { text, .. } => ("ASST", text.as_str(), false),
+                TranscriptKind::ToolGroup { calls, .. } => {
+                    if self.find_prompts_only {
+                        continue;
+                    }
+                    let summary = calls
+                        .iter()
+                        .map(|c| format!("{}({})", c.tool_name, c.args_preview))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if q.is_empty() || summary.to_lowercase().contains(&q) {
+                        let snippet: String = summary.replace('\n', " ").chars().take(72).collect();
+                        out.push((item.id, "TOOL", snippet));
+                    }
+                    continue;
+                }
+                TranscriptKind::Notice { text, .. } => ("NOTE", text.as_str(), false),
+                _ => continue,
+            };
+            if self.find_prompts_only && !is_prompt {
+                continue;
+            }
+            if q.is_empty() || text.to_lowercase().contains(&q) {
+                let first_hit = if q.is_empty() {
+                    text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text)
+                } else {
+                    text.lines()
+                        .find(|l| l.to_lowercase().contains(&q))
+                        .unwrap_or(text)
+                };
+                let snippet: String = first_hit.trim().chars().take(72).collect();
+                out.push((item.id, badge, snippet));
+            }
+        }
+        out.reverse(); // most recent matches first
+        out
+    }
+
+    pub fn jump_to_transcript_item(&mut self, item_id: u64) {
+        if let Some((_, line_idx)) = self.item_line_offsets.iter().find(|(id, _)| *id == item_id) {
+            let target_from_bottom = self.total_transcript_lines.saturating_sub(*line_idx + 4);
+            self.scroll_from_bottom = target_from_bottom.min(self.max_scroll);
+        }
+        self.close_modal();
+    }
+
+    pub fn trigger_enhance_prompt(&mut self) {
+        if self.enhancing_prompt {
+            return;
+        }
+        let draft = self.composer.text.trim().to_string();
+        if draft.is_empty() || draft.starts_with('/') {
+            self.anim.show_toast(
+                "Type a draft prompt first, then press Alt+E",
+                ToastLevel::Info,
+                Duration::from_secs(2),
+            );
+            return;
+        }
+        let preset = self.active_provider_preset();
+        let (api_key, _) = resolve_key(&self.config, preset.id);
+        if preset.requires_key && api_key.is_none() {
+            self.open_providers_modal(Some("Add an API key first.".into()));
+            return;
+        }
+        let model = self
+            .config
+            .fast_model
+            .clone()
+            .unwrap_or_else(|| self.active_model());
+        let runtime = ProviderRuntime {
+            provider_id: preset.id.to_string(),
+            api_style: preset.api_style,
+            base_url: self.config.effective_base_url(preset.id),
+            api_key,
+            model,
+            max_output_tokens: 1024,
+            thinking_enabled: false,
+            prompt_cache_enabled: self.config.prompt_cache_enabled,
+            rate_limit: RateLimitPolicy::for_provider(
+                preset.id,
+                self.config.prevent_rate_limits,
+                self.config.resume_on_rate_limit,
+                self.config.requests_per_minute,
+            ),
+        };
+        self.enhancing_prompt = true;
+        self.anim.show_toast("Enhancing prompt…", ToastLevel::Info, Duration::from_secs(2));
+        spawn_enhance_prompt(runtime, draft, self.cwd.clone(), self.app_tx.clone());
+    }
+
+    pub fn trigger_llm_compact(&mut self) {
+        if self.history.len() <= DEFAULT_KEEP_TAIL + 2 {
+            self.log_slash_echo("/compact", "Nothing to compact yet.");
+            return;
+        }
+        let preset = self.active_provider_preset();
+        let (api_key, _) = resolve_key(&self.config, preset.id);
+        if preset.requires_key && api_key.is_none() {
+            let (compacted, before, after) = compact_history(&self.history, DEFAULT_KEEP_TAIL);
+            if after < before {
+                self.history = compacted;
+                self.context_tokens = after;
+                self.log_slash_echo(
+                    "/compact",
+                    format!("Compacted context (fast): {before} → {after} est. tokens"),
+                );
+            } else {
+                self.log_slash_echo("/compact", "Nothing to compact yet.");
+            }
+            return;
+        }
+        let model = self
+            .config
+            .fast_model
+            .clone()
+            .unwrap_or_else(|| self.active_model());
+        let runtime = ProviderRuntime {
+            provider_id: preset.id.to_string(),
+            api_style: preset.api_style,
+            base_url: self.config.effective_base_url(preset.id),
+            api_key,
+            model: model.clone(),
+            max_output_tokens: 1024,
+            thinking_enabled: false,
+            prompt_cache_enabled: self.config.prompt_cache_enabled,
+            rate_limit: RateLimitPolicy::for_provider(
+                preset.id,
+                self.config.prevent_rate_limits,
+                self.config.resume_on_rate_limit,
+                self.config.requests_per_minute,
+            ),
+        };
+        self.anim.show_toast(
+            format!("Compacting context via {model}…"),
+            ToastLevel::Info,
+            Duration::from_secs(3),
+        );
+        spawn_compact_llm(runtime, self.history.clone(), self.app_tx.clone());
+    }
+}
+
+/// Splits a model ID like `google/gemma-3-12b-it` into `("google", "gemma-3-12b-it")`.
+/// Models without a `/` prefix are placed under the `"other"` group.
+pub fn split_model_vendor(model_id: &str) -> (&str, &str) {
+    match model_id.split_once('/') {
+        Some((vendor, name)) if !vendor.is_empty() && !name.is_empty() => (vendor, name),
+        _ => ("other", model_id),
     }
 }

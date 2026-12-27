@@ -115,6 +115,109 @@ pub fn should_auto_compact(estimated_tokens: u64, context_window: u64, threshold
     estimated_tokens >= limit
 }
 
+/// Uses the configured fast/active LLM to summarize older turns into a crisp handoff block.
+/// Falls back cleanly to deterministic `compact_history` on any error or if it doesn't shrink tokens.
+pub async fn compact_history_llm(
+    runtime: &crate::agent::llm::ProviderRuntime,
+    messages: &[ChatMessage],
+    keep_tail: usize,
+) -> (Vec<ChatMessage>, u64, u64, bool) {
+    let before = estimate_context_tokens(messages);
+    let has_system = messages
+        .first()
+        .map(|m| matches!(m.role, Role::System))
+        .unwrap_or(false);
+    let start_idx = usize::from(has_system);
+
+    if messages.len() <= start_idx + keep_tail + 1 {
+        return (messages.to_vec(), before, before, false);
+    }
+
+    let split_at = messages.len() - keep_tail;
+    let middle = &messages[start_idx..split_at];
+
+    let mut transcript = String::new();
+    const MAX_TRANSCRIPT_BYTES: usize = 24 * 1024;
+    for msg in middle {
+        if transcript.len() >= MAX_TRANSCRIPT_BYTES {
+            transcript.push_str("\n… [truncated]\n");
+            break;
+        }
+        let tag = match msg.role {
+            Role::User => "USER",
+            Role::Assistant => "ASSISTANT",
+            Role::Tool => "TOOL",
+            Role::System => "SYSTEM",
+        };
+        let body = if msg.content.len() > 1200 {
+            format!("{}…", &msg.content[..msg.content.floor_char_boundary(1200)])
+        } else {
+            msg.content.clone()
+        };
+        if !body.trim().is_empty() {
+            transcript.push_str(&format!("[{tag}] {body}\n"));
+        }
+        for tc in &msg.tool_calls {
+            transcript.push_str(&format!("[CALL] {}({})\n", tc.name, truncate_chars(&tc.arguments, 120)));
+        }
+    }
+
+    let client = crate::agent::llm::build_http_client();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let req_msgs = vec![
+        ChatMessage::system(
+            "Compress the conversation segment below into a crisp, factual context summary. \
+             Preserve: (1) user goals & constraints, (2) files created/edited/inspected, \
+             (3) key findings/decisions/test results, (4) unresolved blockers or next steps. \
+             Output plain bullet points under 250 words. No preamble.",
+        ),
+        ChatMessage::user(transcript),
+    ];
+
+    if runtime.rate_limit.prevent
+        && !crate::agent::rate_limits::acquire(&runtime.provider_id, runtime.rate_limit.rpm, &cancel).await
+    {
+        let (c, b, a) = compact_history(messages, keep_tail);
+        return (c, b, a, false);
+    }
+
+    let collect = tokio::spawn(async move {
+        let mut acc = String::new();
+        while let Some(d) = rx.recv().await {
+            if let crate::agent::llm::StreamDelta::Text(t) = d {
+                acc.push_str(&t);
+            }
+        }
+        acc
+    });
+
+    let res = crate::agent::llm::stream_chat(&client, runtime, &req_msgs, &[], tx, cancel).await;
+    let summary_body = collect.await.unwrap_or_default().trim().to_string();
+
+    if res.is_ok() && !summary_body.is_empty() {
+        let mut compacted = Vec::with_capacity(keep_tail + 2);
+        if has_system {
+            compacted.push(messages[0].clone());
+        }
+        compacted.push(ChatMessage::user(format!(
+            "[Compacted context summary of earlier turns]\n\n{summary_body}"
+        )));
+        let mut tail_start = split_at;
+        while tail_start < messages.len() && matches!(messages[tail_start].role, Role::Tool) {
+            tail_start += 1;
+        }
+        compacted.extend_from_slice(&messages[tail_start..]);
+        let after = estimate_context_tokens(&compacted);
+        if after < before {
+            return (compacted, before, after, true);
+        }
+    }
+
+    let (c, b, a) = compact_history(messages, keep_tail);
+    (c, b, a, false)
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()

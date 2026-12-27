@@ -111,6 +111,10 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub thinking_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
 }
 
 impl Usage {
@@ -118,10 +122,37 @@ impl Usage {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.thinking_tokens = self.thinking_tokens.saturating_add(other.thinking_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_creation_tokens = self
+            .cache_creation_tokens
+            .saturating_add(other.cache_creation_tokens);
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thinking_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens)
+    }
+
+    pub fn cache_hit_pct(&self) -> Option<u8> {
+        let total_in = self
+            .input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_creation_tokens);
+        if total_in == 0 || (self.cache_read_tokens == 0 && self.cache_creation_tokens == 0) {
+            return None;
+        }
+        Some(((self.cache_read_tokens as f64 / total_in as f64) * 100.0).round() as u8)
     }
 
     pub fn is_zero(&self) -> bool {
-        self.input_tokens == 0 && self.output_tokens == 0 && self.thinking_tokens == 0
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.thinking_tokens == 0
+            && self.cache_read_tokens == 0
+            && self.cache_creation_tokens == 0
     }
 }
 

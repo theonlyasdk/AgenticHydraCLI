@@ -81,6 +81,18 @@ impl PermissionMode {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelAlias {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -90,6 +102,79 @@ pub struct ProviderOverride {
     /// or user prefers file storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Models marked failing by `/model` probe and hidden from the picker until toggled/reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnimationSettings {
+    #[serde(default = "default_true")]
+    pub mascot_blink: bool,
+    #[serde(default = "default_true")]
+    pub composer_shimmer: bool,
+    #[serde(default = "default_true")]
+    pub spinners: bool,
+    #[serde(default = "default_true")]
+    pub pulse: bool,
+    #[serde(default = "default_true")]
+    pub working_words: bool,
+    #[serde(default = "default_true")]
+    pub transitions: bool,
+}
+
+impl Default for AnimationSettings {
+    fn default() -> Self {
+        Self {
+            mascot_blink: true,
+            composer_shimmer: true,
+            spinners: true,
+            pulse: true,
+            working_words: true,
+            transitions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDisplaySettings {
+    #[serde(default = "default_true")]
+    pub show_args: bool,
+    #[serde(default = "default_true")]
+    pub show_elapsed: bool,
+    #[serde(default = "default_true")]
+    pub show_expand_hint: bool,
+    #[serde(default = "default_true")]
+    pub show_output_args: bool,
+    /// 0 = auto (fill terminal width), otherwise max columns for collapsed argument preview.
+    #[serde(default)]
+    pub arg_preview_cols: u16,
+    #[serde(default = "default_max_output_lines")]
+    pub max_output_lines: u16,
+    #[serde(default = "default_max_diff_lines")]
+    pub max_diff_lines: u16,
+}
+
+fn default_max_output_lines() -> u16 {
+    24
+}
+
+fn default_max_diff_lines() -> u16 {
+    40
+}
+
+impl Default for ToolDisplaySettings {
+    fn default() -> Self {
+        Self {
+            show_args: true,
+            show_elapsed: true,
+            show_expand_hint: true,
+            show_output_args: true,
+            arg_preview_cols: 0,
+            max_output_lines: default_max_output_lines(),
+            max_diff_lines: default_max_diff_lines(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,11 +184,15 @@ pub struct AppConfig {
     #[serde(default)]
     pub verbosity: Verbosity,
     #[serde(default)]
+    pub tool_display: ToolDisplaySettings,
+    #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default = "default_true")]
     pub thinking_enabled: bool,
     #[serde(default = "default_true")]
     pub animations_enabled: bool,
+    #[serde(default)]
+    pub anim_parts: AnimationSettings,
     #[serde(default = "default_true")]
     pub show_timestamps: bool,
     #[serde(default = "default_true")]
@@ -148,12 +237,36 @@ pub struct AppConfig {
     /// Redact detected API keys, tokens, and private keys from tool outputs before sending to LLMs.
     #[serde(default = "default_true")]
     pub scrub_secrets: bool,
+    /// Mask OS usernames in paths, API key previews, custom provider URLs, and cloud account IDs in errors.
+    #[serde(default)]
+    pub streamer_mode: bool,
     /// Global PreToolUse / PostToolUse / on_turn_complete hooks.
     #[serde(default)]
     pub hooks: crate::agent::hooks::HooksConfig,
     /// Workspace directories explicitly trusted to execute repo-local `.hydra/settings.toml` hooks.
     #[serde(default)]
     pub trusted_projects: Vec<String>,
+    /// Ordered backup provider IDs used automatically when the active provider fails or exhausts 429 retries.
+    #[serde(default)]
+    pub fallback_providers: Vec<String>,
+    /// Optional per-session token budget cap (0 = unlimited).
+    #[serde(default)]
+    pub session_token_budget: u64,
+    /// Optional shared token budget cap per `Delegate` subagent run (0 = unlimited).
+    #[serde(default)]
+    pub delegate_token_budget: u64,
+    /// Enable provider prompt-caching markers (e.g., Anthropic ephemeral cache_control).
+    #[serde(default = "default_true")]
+    pub prompt_cache_enabled: bool,
+    /// Automatically resume the most recent saved session for the current folder on startup.
+    #[serde(default = "default_true")]
+    pub auto_resume: bool,
+    /// Allow file mutating tools (`Create`, `Edit`, `MultiEdit`) outside the active workspace directory.
+    #[serde(default)]
+    pub allow_outside_cwd: bool,
+    /// Optional model metadata aliases for custom gateways/proxies (`[model_aliases."my-id"]`).
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, ModelAlias>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderOverride>,
 }
@@ -171,7 +284,7 @@ fn default_max_tokens() -> u32 {
 }
 
 fn default_context_window() -> u64 {
-    128_000
+    0
 }
 
 impl Default for AppConfig {
@@ -179,9 +292,11 @@ impl Default for AppConfig {
         Self {
             active_provider: default_provider_id(),
             verbosity: Verbosity::High,
+            tool_display: ToolDisplaySettings::default(),
             permission_mode: PermissionMode::Ask,
             thinking_enabled: true,
             animations_enabled: true,
+            anim_parts: AnimationSettings::default(),
             show_timestamps: true,
             show_perf_metrics: true,
             auto_expand_tools: false,
@@ -199,8 +314,16 @@ impl Default for AppConfig {
             auto_compact: true,
             auto_compact_threshold: default_compact_threshold(),
             scrub_secrets: true,
+            streamer_mode: false,
             hooks: crate::agent::hooks::HooksConfig::default(),
             trusted_projects: Vec::new(),
+            fallback_providers: Vec::new(),
+            session_token_budget: 0,
+            delegate_token_budget: 0,
+            prompt_cache_enabled: true,
+            auto_resume: true,
+            allow_outside_cwd: false,
+            model_aliases: BTreeMap::new(),
             providers: BTreeMap::new(),
         }
     }
@@ -208,7 +331,15 @@ impl Default for AppConfig {
 
 /// Returns `%LOCALAPPDATA%\ASDK\AgenticHydraCLI` on Windows, or XDG equivalent elsewhere.
 pub fn app_data_dir() -> PathBuf {
-    #[cfg(windows)]
+    #[cfg(test)]
+    {
+        return std::env::temp_dir()
+            .join(format!("hydra_test_{}", std::process::id()))
+            .join("ASDK")
+            .join("AgenticHydraCLI");
+    }
+
+    #[cfg(all(not(test), windows))]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             if !local_app_data.trim().is_empty() {
@@ -219,11 +350,13 @@ pub fn app_data_dir() -> PathBuf {
         }
     }
 
-    if let Some(dirs) = directories::ProjectDirs::from("com", "ASDK", "AgenticHydraCLI") {
-        return dirs.data_local_dir().to_path_buf();
+    #[cfg(not(test))]
+    {
+        if let Some(dirs) = directories::ProjectDirs::from("com", "ASDK", "AgenticHydraCLI") {
+            return dirs.data_local_dir().to_path_buf();
+        }
+        PathBuf::from(".agentic-hydra-cli")
     }
-
-    PathBuf::from(".agentic-hydra-cli")
 }
 
 pub fn config_path() -> PathBuf {
@@ -255,6 +388,22 @@ impl AppConfig {
         std::fs::rename(&tmp, &path)
             .with_context(|| format!("failed to commit config {}", path.display()))?;
         Ok(())
+    }
+
+    pub fn effective_context_window(&self, model_id: &str) -> u64 {
+        if let Some(alias_win) = self
+            .model_aliases
+            .get(model_id)
+            .and_then(|a| a.context_window)
+            .filter(|&w| w > 0)
+        {
+            return alias_win;
+        }
+        if self.context_window == 0 {
+            crate::config::providers::inferred_context_window(model_id)
+        } else {
+            self.context_window
+        }
     }
 
     pub fn effective_base_url(&self, provider_id: &str) -> String {
@@ -319,6 +468,37 @@ impl AppConfig {
             .filter(|s| !s.trim().is_empty())
     }
 
+    pub fn is_model_hidden(&self, provider_id: &str, model_id: &str) -> bool {
+        self.providers
+            .get(provider_id)
+            .map(|p| p.hidden_models.iter().any(|m| m == model_id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_model_hidden(&mut self, provider_id: &str, model_id: &str, hidden: bool) {
+        let entry = self.providers.entry(provider_id.to_string()).or_default();
+        if hidden {
+            if !entry.hidden_models.iter().any(|m| m == model_id) {
+                entry.hidden_models.push(model_id.to_string());
+            }
+        } else {
+            entry.hidden_models.retain(|m| m != model_id);
+        }
+    }
+
+    pub fn clear_hidden_models(&mut self, provider_id: &str) {
+        if let Some(entry) = self.providers.get_mut(provider_id) {
+            entry.hidden_models.clear();
+        }
+    }
+
+    pub fn hidden_models_count(&self, provider_id: &str) -> usize {
+        self.providers
+            .get(provider_id)
+            .map(|p| p.hidden_models.len())
+            .unwrap_or(0)
+    }
+
     pub fn is_project_trusted(&self, cwd: &std::path::Path) -> bool {
         let needle = cwd.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
         self.trusted_projects.iter().any(|p| {
@@ -379,5 +559,25 @@ mod tests {
         assert!(path.contains("AgenticHydraCLI"));
         #[cfg(windows)]
         assert!(path.contains("ASDK"));
+    }
+
+    #[test]
+    fn hidden_models_persist_and_reset_per_provider() {
+        let mut cfg = AppConfig::default();
+        cfg.set_model_hidden("nvidia_nim", "broken/model-a", true);
+        cfg.set_model_hidden("nvidia_nim", "broken/model-a", true); // deduped
+        cfg.set_model_hidden("nvidia_nim", "broken/model-b", true);
+        assert_eq!(cfg.hidden_models_count("nvidia_nim"), 2);
+        assert!(cfg.is_model_hidden("nvidia_nim", "broken/model-a"));
+        assert!(!cfg.is_model_hidden("openrouter", "broken/model-a"));
+
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let reloaded: AppConfig = toml::from_str(&raw).unwrap();
+        assert!(reloaded.is_model_hidden("nvidia_nim", "broken/model-b"));
+
+        cfg.set_model_hidden("nvidia_nim", "broken/model-a", false);
+        assert_eq!(cfg.hidden_models_count("nvidia_nim"), 1);
+        cfg.clear_hidden_models("nvidia_nim");
+        assert_eq!(cfg.hidden_models_count("nvidia_nim"), 0);
     }
 }

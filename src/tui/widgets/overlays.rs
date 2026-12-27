@@ -282,7 +282,13 @@ pub fn render_sessions_modal(frame: &mut Frame, area: Rect, app: &App) {
                 s.updated_at,
                 s.model,
                 format_tokens(s.total_usage.input_tokens + s.total_usage.output_tokens),
-                truncate_middle(&s.cwd.display().to_string(), 32)
+                truncate_middle(
+                    &crate::agent::scrub::redact_path_for_display(
+                        &s.cwd.display().to_string(),
+                        app.config.streamer_mode,
+                    ),
+                    32,
+                )
             );
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
@@ -582,7 +588,10 @@ pub fn render_context_modal(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let used = sys_tok + mem_tok + img_tok + tool_tok + chat_tok;
-    let window = app.config.context_window.max(1);
+    let window = app
+        .config
+        .effective_context_window(&app.active_model())
+        .max(1);
     let free = window.saturating_sub(used);
 
     // Stacked horizontal bar
@@ -648,8 +657,95 @@ pub fn render_context_modal(frame: &mut Frame, area: Rect, app: &App) {
         ])),
         Rect::new(inner.x, y, inner.width, 1),
     );
+    y += 1;
 
     let foot_y = inner.y + inner.height.saturating_sub(1);
+    if y + 1 < foot_y {
+        if let Some(hit_pct) = app.total_usage.cache_hit_pct() {
+            let total_in = app
+                .total_usage
+                .input_tokens
+                .saturating_add(app.total_usage.cache_read_tokens)
+                .saturating_add(app.total_usage.cache_creation_tokens);
+            let detail = if app.total_usage.cache_creation_tokens > 0 {
+                format!(
+                    "{hit_pct}% hit (read {} · write {} / {} in)",
+                    format_tokens(app.total_usage.cache_read_tokens),
+                    format_tokens(app.total_usage.cache_creation_tokens),
+                    format_tokens(total_in)
+                )
+            } else {
+                format!(
+                    "{hit_pct}% hit ({} / {} input tokens cached)",
+                    format_tokens(app.total_usage.cache_read_tokens),
+                    format_tokens(total_in)
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("  Cache: ", Style::default().fg(TEXT_DIM)),
+                    Span::styled(detail, Style::default().fg(STATUS_OK)),
+                ])),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+    }
+    let eff_budget = app
+        .project_settings
+        .as_ref()
+        .and_then(|p| p.budget_tokens)
+        .unwrap_or(app.config.session_token_budget);
+    if eff_budget > 0 && y + 1 < foot_y {
+        let s_used = app.total_usage.total_tokens();
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("  Budget: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(
+                    format!("{} / {} session tokens", format_tokens(s_used), format_tokens(eff_budget)),
+                    Style::default().fg(if s_used >= eff_budget { STATUS_ERR } else { STATUS_WARN }),
+                ),
+            ])),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+    }
+    if let Some(ref mem) = app.project_memory {
+        if y + 1 < foot_y {
+            let max_c = inner.width.saturating_sub(12) as usize;
+            let prov = mem.provenance_summary();
+            let shown: String = prov.chars().take(max_c).collect();
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("  Rules: ", Style::default().fg(TEXT_DIM)),
+                    Span::styled(shown, Style::default().fg(ACCENT_BRIGHT)),
+                ])),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+    }
+    if !app.skills.is_empty() && y + 1 < foot_y {
+        let names: String = app
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let max_c = inner.width.saturating_sub(14) as usize;
+        let shown: String = names.chars().take(max_c).collect();
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("  Skills: ", Style::default().fg(TEXT_DIM)),
+                Span::styled(
+                    format!("{} ({shown})", app.skills.len()),
+                    Style::default().fg(STATUS_OK),
+                ),
+            ])),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" p", Style::default().fg(STATUS_WARN)),

@@ -17,11 +17,25 @@ use crate::tui::widgets::provider_modal::centered_rect;
 pub enum SettingId {
     AgentMode,
     Verbosity,
+    ToolShowArgs,
+    ToolArgWidth,
+    ToolShowElapsed,
+    ToolShowExpandHint,
+    ToolShowOutputArgs,
+    ToolMaxOutputLines,
+    ToolMaxDiffLines,
     ThinkingBlocks,
     MicroAnimations,
+    AnimMascotBlink,
+    AnimComposerShimmer,
+    AnimSpinners,
+    AnimPulse,
+    AnimWorkingWords,
+    AnimTransitions,
     ShowTimestamps,
     ShowPerfMetrics,
     AutoExpandTools,
+    AutoResume,
     RelativeTime,
     ContextWindow,
     MaxOutputTokens,
@@ -33,6 +47,7 @@ pub enum SettingId {
     AutoCompact,
     CompactThreshold,
     ScrubSecrets,
+    StreamerMode,
 }
 
 pub struct SettingItem {
@@ -53,6 +68,41 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
         description: "'high': one line per call. 'medium': consolidated verbs (2 Read, 1 Edited). 'low': all calls on one line.",
     },
     SettingItem {
+        id: SettingId::ToolShowArgs,
+        label: "  Tools: Show Args",
+        description: "Show file paths and command previews inside collapsed tool calls (off = tool name only).",
+    },
+    SettingItem {
+        id: SettingId::ToolArgWidth,
+        label: "  Tools: Arg Width",
+        description: "Cap on collapsed tool argument preview columns ('auto' uses full terminal width).",
+    },
+    SettingItem {
+        id: SettingId::ToolShowElapsed,
+        label: "  Tools: Show Elapsed",
+        description: "Display live elapsed duration next to running tool calls.",
+    },
+    SettingItem {
+        id: SettingId::ToolShowExpandHint,
+        label: "  Tools: Expand Hint",
+        description: "Show '(ctrl+o to expand)' / '(ctrl+o to collapse)' hints on tool groups.",
+    },
+    SettingItem {
+        id: SettingId::ToolShowOutputArgs,
+        label: "  Tools: Raw Args Line",
+        description: "Include the raw JSON 'args:' header line when a tool call is expanded.",
+    },
+    SettingItem {
+        id: SettingId::ToolMaxOutputLines,
+        label: "  Tools: Max Out Lines",
+        description: "Maximum lines of tool stdout/output shown when expanded.",
+    },
+    SettingItem {
+        id: SettingId::ToolMaxDiffLines,
+        label: "  Tools: Max Diff Lines",
+        description: "Maximum diff lines shown when an Edit/Create tool call is expanded.",
+    },
+    SettingItem {
         id: SettingId::ThinkingBlocks,
         label: "Thinking Blocks",
         description: "Show expandable reasoning traces emitted by thinking-capable models (e.g. DeepSeek R1, Nemotron, Claude).",
@@ -60,7 +110,37 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
     SettingItem {
         id: SettingId::MicroAnimations,
         label: "Micro-Animations",
-        description: "Enable animated Hydra mascot blinking, composer gradient shimmer while working, and pulsing tool call dots.",
+        description: "Master switch for all TUI animations (individual components can also be toggled below).",
+    },
+    SettingItem {
+        id: SettingId::AnimMascotBlink,
+        label: "  Anim: Mascot Blink",
+        description: "Hydra mascot eye blinking while idle and temporary happy/error mood flashes.",
+    },
+    SettingItem {
+        id: SettingId::AnimComposerShimmer,
+        label: "  Anim: Composer Shimmer",
+        description: "Traveling gradient shimmer along the composer divider line while working.",
+    },
+    SettingItem {
+        id: SettingId::AnimSpinners,
+        label: "  Anim: Spinners & Dots",
+        description: "Animated braille spinners and pulsing tool status dots (off = static dot).",
+    },
+    SettingItem {
+        id: SettingId::AnimPulse,
+        label: "  Anim: Cyan Pulse Glow",
+        description: "Breathing cyan color pulse on streaming cursor, thinking header, and working line.",
+    },
+    SettingItem {
+        id: SettingId::AnimWorkingWords,
+        label: "  Anim: Working Words",
+        description: "Rotate playful words (Discombobulating, Marinating, etc.) instead of static 'Working'.",
+    },
+    SettingItem {
+        id: SettingId::AnimTransitions,
+        label: "  Anim: Open Transitions",
+        description: "Smooth expand transitions when opening the startup box and modal dialogs.",
     },
     SettingItem {
         id: SettingId::ShowTimestamps,
@@ -76,6 +156,11 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
         id: SettingId::AutoExpandTools,
         label: "Auto-Expand Tools",
         description: "Automatically expand tool call diffs and command outputs instead of collapsing them behind (ctrl+o to expand).",
+    },
+    SettingItem {
+        id: SettingId::AutoResume,
+        label: "Auto-Resume Session",
+        description: "Automatically resume the most recent saved session for the current folder on startup (use --new to start fresh).",
     },
     SettingItem {
         id: SettingId::RelativeTime,
@@ -132,6 +217,11 @@ pub const SETTINGS_ITEMS: &[SettingItem] = &[
         label: "Scrub Secrets",
         description: "Redact detected API keys, bearer tokens, and private keys from tool outputs before sending to providers.",
     },
+    SettingItem {
+        id: SettingId::StreamerMode,
+        label: "Streamer Mode",
+        description: "Hide OS usernames in paths, fully mask API keys & custom URLs in /providers, and redact cloud account/org IDs from errors.",
+    },
 ];
 
 pub fn filtered_settings(query: &str) -> Vec<&'static SettingItem> {
@@ -154,16 +244,55 @@ pub fn setting_value(app: &App, id: SettingId) -> (String, Color) {
             permission_mode_color(app.config.permission_mode),
         ),
         SettingId::Verbosity => (app.config.verbosity.label().to_string(), ACCENT_BRIGHT),
+        SettingId::ToolShowArgs => on_off(app.config.tool_display.show_args),
+        SettingId::ToolArgWidth => {
+            if app.config.tool_display.arg_preview_cols == 0 {
+                ("auto".to_string(), ACCENT_BRIGHT)
+            } else {
+                (format!("{} cols", app.config.tool_display.arg_preview_cols), TEXT_PRIMARY)
+            }
+        }
+        SettingId::ToolShowElapsed => on_off(app.config.tool_display.show_elapsed),
+        SettingId::ToolShowExpandHint => on_off(app.config.tool_display.show_expand_hint),
+        SettingId::ToolShowOutputArgs => on_off(app.config.tool_display.show_output_args),
+        SettingId::ToolMaxOutputLines => (
+            format!("{} lines", app.config.tool_display.max_output_lines),
+            TEXT_PRIMARY,
+        ),
+        SettingId::ToolMaxDiffLines => (
+            format!("{} lines", app.config.tool_display.max_diff_lines),
+            TEXT_PRIMARY,
+        ),
         SettingId::ThinkingBlocks => on_off(app.config.thinking_enabled),
         SettingId::MicroAnimations => on_off(app.config.animations_enabled),
+        SettingId::AnimMascotBlink => on_off(app.config.anim_parts.mascot_blink),
+        SettingId::AnimComposerShimmer => on_off(app.config.anim_parts.composer_shimmer),
+        SettingId::AnimSpinners => on_off(app.config.anim_parts.spinners),
+        SettingId::AnimPulse => on_off(app.config.anim_parts.pulse),
+        SettingId::AnimWorkingWords => on_off(app.config.anim_parts.working_words),
+        SettingId::AnimTransitions => on_off(app.config.anim_parts.transitions),
         SettingId::ShowTimestamps => on_off(app.config.show_timestamps),
         SettingId::ShowPerfMetrics => on_off(app.config.show_perf_metrics),
         SettingId::AutoExpandTools => on_off(app.config.auto_expand_tools),
+        SettingId::AutoResume => on_off(app.config.auto_resume),
         SettingId::RelativeTime => on_off(app.config.relative_time),
-        SettingId::ContextWindow => (
-            format!("{}k", app.config.context_window / 1000),
-            TEXT_PRIMARY,
-        ),
+        SettingId::ContextWindow => {
+            if app.config.context_window == 0 {
+                let inferred = crate::config::providers::inferred_context_window(&app.active_model());
+                (
+                    format!(
+                        "auto ({})",
+                        crate::config::providers::format_context_window(inferred)
+                    ),
+                    ACCENT_BRIGHT,
+                )
+            } else {
+                (
+                    crate::config::providers::format_context_window(app.config.context_window),
+                    TEXT_PRIMARY,
+                )
+            }
+        }
         SettingId::MaxOutputTokens => (app.config.max_output_tokens.to_string(), TEXT_PRIMARY),
         SettingId::PreventRateLimits => on_off(app.config.prevent_rate_limits),
         SettingId::ResumeOnRateLimit => on_off(app.config.resume_on_rate_limit),
@@ -197,6 +326,7 @@ pub fn setting_value(app: &App, id: SettingId) -> (String, Color) {
             ACCENT_BRIGHT,
         ),
         SettingId::ScrubSecrets => on_off(app.config.scrub_secrets),
+        SettingId::StreamerMode => on_off(app.config.streamer_mode),
     }
 }
 
@@ -208,7 +338,7 @@ fn on_off(v: bool) -> (String, Color) {
     }
 }
 
-const CONTEXT_CHOICES: &[u64] = &[32_000, 64_000, 128_000, 200_000, 256_000];
+const CONTEXT_CHOICES: &[u64] = &[0, 32_000, 64_000, 128_000, 200_000, 256_000, 1_000_000];
 const MAX_OUT_CHOICES: &[u32] = &[2048, 4096, 8192, 16384];
 const RPM_CHOICES: &[u32] = &[0, 10, 20, 30, 40, 60, 120];
 
@@ -225,16 +355,98 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
                     PermissionMode::Plan => PermissionMode::Turbo,
                 }
             };
+            app.sync_live_permission_mode();
         }
         SettingId::Verbosity => {
             app.config.verbosity = app.config.verbosity.toggle();
+        }
+        SettingId::ToolShowArgs => {
+            app.config.tool_display.show_args = !app.config.tool_display.show_args;
+        }
+        SettingId::ToolArgWidth => {
+            const WIDTHS: &[u16] = &[0, 40, 60, 80, 120];
+            let cur = WIDTHS
+                .iter()
+                .position(|&w| w == app.config.tool_display.arg_preview_cols)
+                .unwrap_or(0);
+            let next = if forward {
+                (cur + 1) % WIDTHS.len()
+            } else if cur == 0 {
+                WIDTHS.len() - 1
+            } else {
+                cur - 1
+            };
+            app.config.tool_display.arg_preview_cols = WIDTHS[next];
+        }
+        SettingId::ToolShowElapsed => {
+            app.config.tool_display.show_elapsed = !app.config.tool_display.show_elapsed;
+        }
+        SettingId::ToolShowExpandHint => {
+            app.config.tool_display.show_expand_hint = !app.config.tool_display.show_expand_hint;
+        }
+        SettingId::ToolShowOutputArgs => {
+            app.config.tool_display.show_output_args = !app.config.tool_display.show_output_args;
+        }
+        SettingId::ToolMaxOutputLines => {
+            const CAPS: &[u16] = &[8, 16, 24, 48, 100];
+            let cur = CAPS
+                .iter()
+                .position(|&c| c == app.config.tool_display.max_output_lines)
+                .unwrap_or(2);
+            let next = if forward {
+                (cur + 1) % CAPS.len()
+            } else if cur == 0 {
+                CAPS.len() - 1
+            } else {
+                cur - 1
+            };
+            app.config.tool_display.max_output_lines = CAPS[next];
+        }
+        SettingId::ToolMaxDiffLines => {
+            const CAPS: &[u16] = &[12, 24, 40, 80, 160];
+            let cur = CAPS
+                .iter()
+                .position(|&c| c == app.config.tool_display.max_diff_lines)
+                .unwrap_or(2);
+            let next = if forward {
+                (cur + 1) % CAPS.len()
+            } else if cur == 0 {
+                CAPS.len() - 1
+            } else {
+                cur - 1
+            };
+            app.config.tool_display.max_diff_lines = CAPS[next];
         }
         SettingId::ThinkingBlocks => {
             app.config.thinking_enabled = !app.config.thinking_enabled;
         }
         SettingId::MicroAnimations => {
             app.config.animations_enabled = !app.config.animations_enabled;
-            app.anim.enabled = app.config.animations_enabled;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimMascotBlink => {
+            app.config.anim_parts.mascot_blink = !app.config.anim_parts.mascot_blink;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimComposerShimmer => {
+            app.config.anim_parts.composer_shimmer = !app.config.anim_parts.composer_shimmer;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimSpinners => {
+            app.config.anim_parts.spinners = !app.config.anim_parts.spinners;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimPulse => {
+            app.config.anim_parts.pulse = !app.config.anim_parts.pulse;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimWorkingWords => {
+            app.config.anim_parts.working_words = !app.config.anim_parts.working_words;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
+        }
+        SettingId::AnimTransitions => {
+            app.config.anim_parts.transitions = !app.config.anim_parts.transitions;
+            app.anim.sync_settings(app.config.animations_enabled, app.config.anim_parts);
         }
         SettingId::ShowTimestamps => {
             app.config.show_timestamps = !app.config.show_timestamps;
@@ -246,6 +458,9 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
             app.config.auto_expand_tools = !app.config.auto_expand_tools;
             app.tools_expanded_default = app.config.auto_expand_tools;
         }
+        SettingId::AutoResume => {
+            app.config.auto_resume = !app.config.auto_resume;
+        }
         SettingId::RelativeTime => {
             app.config.relative_time = !app.config.relative_time;
         }
@@ -253,7 +468,7 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
             let cur = CONTEXT_CHOICES
                 .iter()
                 .position(|&c| c == app.config.context_window)
-                .unwrap_or(2);
+                .unwrap_or(0);
             let next = if forward {
                 (cur + 1) % CONTEXT_CHOICES.len()
             } else if cur == 0 {
@@ -303,6 +518,9 @@ pub fn cycle_setting(app: &mut App, id: SettingId, forward: bool) {
         }
         SettingId::ScrubSecrets => {
             app.config.scrub_secrets = !app.config.scrub_secrets;
+        }
+        SettingId::StreamerMode => {
+            app.config.streamer_mode = !app.config.streamer_mode;
         }
         SettingId::RequestsPerMinute => {
             let cur = RPM_CHOICES
@@ -484,8 +702,12 @@ pub fn render_config_modal(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         format!("[{}-{} of {} items]", start + 1, end, total)
     };
-    let path_disp = truncate_middle(
+    let cfg_path_str = crate::agent::scrub::redact_path_for_display(
         &config_path().display().to_string(),
+        app.config.streamer_mode,
+    );
+    let path_disp = truncate_middle(
+        &cfg_path_str,
         (content_w as usize).saturating_sub(range_text.len() + 6),
     );
     frame.render_widget(

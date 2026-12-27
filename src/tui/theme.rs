@@ -13,7 +13,7 @@ pub const MASCOT_SHADE: Color = Color::Rgb(6, 182, 212); // Deeper cyan lower/li
 pub const MASCOT_HIGHLIGHT: Color = Color::Rgb(165, 243, 252); // Soft ice crest highlight
 pub const MASCOT_EYE: Color = Color::Rgb(10, 15, 24); // Crisp dark eyes
 
-pub const TOOL_NAME: Color = Color::Rgb(234, 179, 8); // Warm gold/yellow (img4)
+pub const TOOL_NAME: Color = Color::Rgb(218, 210, 128); // Soft muted yellow (matches agy)
 pub const USAGE_AMBER: Color = Color::Rgb(250, 204, 21); // Token usage line (img5)
 
 pub const STATUS_OK: Color = Color::Rgb(74, 222, 128); // Green tool dot (img4/5)
@@ -22,6 +22,8 @@ pub const STATUS_TURBO: Color = Color::Rgb(244, 114, 182); // Punchy magenta-pin
 pub const STATUS_ERR: Color = Color::Rgb(248, 113, 113); // Red error dot (img4)
 
 pub const TEXT_PRIMARY: Color = Color::Rgb(241, 245, 249);
+pub const THINKING_HEADER: Color = Color::Rgb(188, 196, 206); // Soft light grey when done
+pub const THINKING_TEXT: Color = Color::Rgb(203, 213, 225); // Crisp non-italic thought prose
 pub const TEXT_MUTED: Color = Color::Rgb(148, 163, 184);
 pub const TEXT_DIM: Color = Color::Rgb(100, 116, 139);
 pub const BORDER_SUBTLE: Color = Color::Rgb(55, 65, 81);

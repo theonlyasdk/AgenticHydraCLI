@@ -557,11 +557,129 @@ pub fn render_split_pane(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(STATUS_WARN),
             )));
             lines.push(Line::from(Span::styled(
-                format!(" Budget: {}", format_tokens(app.config.context_window)),
+                format!(
+                    " Budget: {}",
+                    format_tokens(app.config.effective_context_window(&app.active_model()))
+                ),
                 Style::default().fg(TEXT_DIM),
             )));
         }
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub fn render_find_modal(frame: &mut Frame, area: Rect, app: &App) {
+    let rect = centered_rect(area, 76, 62, app.anim.modal_progress);
+    frame.render_widget(Clear, rect);
+
+    let mode_tag = if app.find_prompts_only {
+        "PROMPTS ONLY"
+    } else {
+        "ALL"
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" ◈ Search Transcript / Jump ({mode_tag}) "),
+            Style::default()
+                .fg(ACCENT_BRIGHT)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_PRIMARY))
+        .style(Style::default().bg(SURFACE_MODAL));
+
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 6 || inner.width < 30 {
+        return;
+    }
+
+    let mut y = inner.y;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("  > ", Style::default().fg(ACCENT_BRIGHT)),
+            Span::styled(
+                if app.find_query.is_empty() {
+                    "type to filter transcript…".to_string()
+                } else {
+                    app.find_query.clone()
+                },
+                Style::default().fg(if app.find_query.is_empty() {
+                    TEXT_DIM
+                } else {
+                    TEXT_PRIMARY
+                }),
+            ),
+        ])),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 1;
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(BORDER_SUBTLE),
+        )),
+        Rect::new(inner.x, y, inner.width, 1),
+    );
+    y += 1;
+
+    let matches = app.find_matches();
+    let max_rows = inner.height.saturating_sub(4) as usize;
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "  No matching messages.",
+                Style::default().fg(TEXT_MUTED),
+            )),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    } else {
+        let sel = app.find_selected.min(matches.len() - 1);
+        let start = sel.saturating_sub(max_rows.saturating_sub(1));
+        for (idx, (_, badge, snippet)) in matches.iter().enumerate().skip(start).take(max_rows) {
+            let active = idx == sel;
+            let badge_col = match *badge {
+                "USER" => ACCENT_BRIGHT,
+                "ASST" => STATUS_OK,
+                "TOOL" => STATUS_WARN,
+                _ => TEXT_DIM,
+            };
+            let bg = if active { SURFACE_ELEVATED } else { SURFACE_MODAL };
+            let text_w = inner.width.saturating_sub(12) as usize;
+            let line = Line::from(vec![
+                Span::styled(
+                    if active { " ▸ " } else { "   " },
+                    Style::default().fg(ACCENT_BRIGHT).bg(bg),
+                ),
+                Span::styled(
+                    format!("{badge:<4} "),
+                    Style::default().fg(badge_col).bg(bg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    truncate_end(snippet, text_w),
+                    Style::default().fg(TEXT_PRIMARY).bg(bg),
+                ),
+            ]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(bg)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+    }
+
+    let foot_y = inner.y + inner.height.saturating_sub(1);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Enter", Style::default().fg(STATUS_OK)),
+            Span::styled(" jump  ", Style::default().fg(TEXT_DIM)),
+            Span::styled("Tab", Style::default().fg(ACCENT_BRIGHT)),
+            Span::styled(" all/prompts  ", Style::default().fg(TEXT_DIM)),
+            Span::styled("Esc", Style::default().fg(ACCENT_BLUE)),
+            Span::styled(" close", Style::default().fg(TEXT_DIM)),
+        ])),
+        Rect::new(inner.x, foot_y, inner.width, 1),
+    );
 }

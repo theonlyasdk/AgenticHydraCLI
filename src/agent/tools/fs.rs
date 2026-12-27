@@ -202,6 +202,87 @@ pub async fn multi_edit_file(args: &Value, cwd: &Path) -> ToolExecutionOutput {
     )
 }
 
+pub async fn delete_file(args: &Value, cwd: &Path, allow_outside_cwd: bool) -> ToolExecutionOutput {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return ToolExecutionOutput::err("Missing required argument: path");
+    };
+    let path = match crate::agent::tools::resolve_path_checked(cwd, raw_path, allow_outside_cwd) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err(e),
+    };
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) => m,
+        Err(e) => return ToolExecutionOutput::err(format!("Failed to stat {}: {e}", path.display())),
+    };
+    if meta.is_dir() {
+        return ToolExecutionOutput::err(format!(
+            "Refusing to delete directory {}: use Bash if intentional.",
+            path.display()
+        ));
+    }
+    let old_text = if meta.len() <= 512 * 1024 {
+        tokio::fs::read_to_string(&path).await.ok()
+    } else {
+        None
+    };
+    if let Err(e) = tokio::fs::remove_file(&path).await {
+        return ToolExecutionOutput::err(format!("Failed to delete {}: {e}", path.display()));
+    }
+    if let Some(old) = old_text {
+        let diff = make_unified_diff(&old, "");
+        ToolExecutionOutput::ok_with_diff(format!("Deleted {}", path.display()), diff)
+    } else {
+        ToolExecutionOutput::ok(format!("Deleted {}", path.display()))
+    }
+}
+
+pub async fn move_file(args: &Value, cwd: &Path, allow_outside_cwd: bool) -> ToolExecutionOutput {
+    let Some(raw_from) = args.get("from").and_then(|v| v.as_str()) else {
+        return ToolExecutionOutput::err("Missing required argument: from");
+    };
+    let Some(raw_to) = args.get("to").and_then(|v| v.as_str()) else {
+        return ToolExecutionOutput::err("Missing required argument: to");
+    };
+    let from = match crate::agent::tools::resolve_path_checked(cwd, raw_from, allow_outside_cwd) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err(e),
+    };
+    let to = match crate::agent::tools::resolve_path_checked(cwd, raw_to, allow_outside_cwd) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err(e),
+    };
+    if !from.exists() {
+        return ToolExecutionOutput::err(format!("Source path does not exist: {}", from.display()));
+    }
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                return ToolExecutionOutput::err(format!(
+                    "Failed to create directory {}: {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    match tokio::fs::rename(&from, &to).await {
+        Ok(()) => ToolExecutionOutput::ok(format!("Moved {} → {}", from.display(), to.display())),
+        Err(_) => {
+            // Cross-device fallback for files
+            if from.is_file() {
+                if let Err(e) = tokio::fs::copy(&from, &to).await {
+                    return ToolExecutionOutput::err(format!("Failed to copy {} → {}: {e}", from.display(), to.display()));
+                }
+                if let Err(e) = tokio::fs::remove_file(&from).await {
+                    return ToolExecutionOutput::err(format!("Copied to {} but failed removing {}: {e}", to.display(), from.display()));
+                }
+                ToolExecutionOutput::ok(format!("Moved {} → {}", from.display(), to.display()))
+            } else {
+                ToolExecutionOutput::err(format!("Failed to move {} → {}", from.display(), to.display()))
+            }
+        }
+    }
+}
+
 pub async fn list_dir(args: &Value, cwd: &Path) -> ToolExecutionOutput {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let path = resolve_path(cwd, raw_path);
@@ -334,6 +415,28 @@ mod tests {
         assert!(!bad_multi.success);
         let unchanged = tokio::fs::read_to_string(dir.join("nested/hello.txt")).await.unwrap();
         assert!(unchanged.contains("line 1"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn move_and_delete_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hydra_mv_del_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        tokio::fs::write(dir.join("a.txt"), "hello\n").await.unwrap();
+
+        let mv = move_file(&serde_json::json!({ "from": "a.txt", "to": "sub/b.txt" }), &dir, false).await;
+        assert!(mv.success);
+        assert!(!dir.join("a.txt").exists());
+        assert!(dir.join("sub/b.txt").exists());
+
+        assert!(!move_file(&serde_json::json!({ "from": "sub/b.txt", "to": "../escape.txt" }), &dir, false).await.success);
+
+        let del = delete_file(&serde_json::json!({ "path": "sub/b.txt" }), &dir, false).await;
+        assert!(del.success);
+        assert!(del.diff.unwrap().contains("-hello"));
+        assert!(!dir.join("sub/b.txt").exists());
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

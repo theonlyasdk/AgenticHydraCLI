@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::agent::memory::ProjectMemory;
+use crate::agent::skills::{format_skills_catalog, SkillMeta};
 use crate::config::PermissionMode;
 
 pub fn build_system_prompt(
@@ -8,6 +9,7 @@ pub fn build_system_prompt(
     mode: PermissionMode,
     model: &str,
     memory: Option<&ProjectMemory>,
+    skills: &[SkillMeta],
 ) -> String {
     let os_name = if cfg!(windows) {
         "Windows"
@@ -51,6 +53,11 @@ pub fn build_system_prompt(
             "\n\n--- Project Memory ({}) ---\n{}\n--- End Project Memory ---",
             mem.file_name, mem.content
         ));
+    }
+
+    let catalog = format_skills_catalog(skills);
+    if !catalog.is_empty() {
+        prompt.push_str(&catalog);
     }
 
     prompt

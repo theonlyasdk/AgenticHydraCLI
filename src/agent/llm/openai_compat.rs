@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::llm::{ModelInfo, ProviderRuntime, SseParser, StreamDelta, StreamError, ToolSpec};
+use crate::agent::llm::{
+    format_http_error, format_reqwest_error, ModelInfo, ProviderRuntime, SseParser, StreamDelta,
+    StreamError, ToolSpec, STREAM_IDLE_TIMEOUT,
+};
 use crate::agent::message::{ChatMessage, Role, ToolCall, Usage};
 use crate::agent::rate_limits::{note_response_headers, rate_limit_wait_ms, retry_hint_from_body_ms};
-use crate::config::secrets::redact_secret;
 
 #[derive(Default)]
 struct PartialToolCall {
@@ -137,7 +139,7 @@ pub async fn stream_chat(
         let send_fut = req.send();
         let res = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            r = send_fut => r.map_err(|e| redact_secret(&format!("Request failed: {e}"), runtime.api_key.as_deref()))?,
+            r = send_fut => r.map_err(|e| format_reqwest_error(&e, &format!("connecting to {}", runtime.provider_id), runtime.api_key.as_deref()))?,
         };
 
         if res.status().is_success() {
@@ -176,10 +178,7 @@ pub async fn stream_chat(
         }
 
         let snippet = extract_error_message(&err_text);
-        let message = redact_secret(
-            &format!("HTTP {status}: {snippet}"),
-            runtime.api_key.as_deref(),
-        );
+        let message = format_http_error(status, &snippet, runtime.api_key.as_deref());
         if status.as_u16() == 429 {
             let wait_ms = rate_limit_wait_ms(
                 &runtime.provider_id,
@@ -199,18 +198,36 @@ pub async fn stream_chat(
     let mut parser = SseParser::default();
     let mut partial_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
     let mut utf8_buf: Vec<u8> = Vec::new();
+    let mut saw_stream_end = false;
+    let mut saw_any_content = false;
 
     loop {
         let next_chunk = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            item = byte_stream.next() => item,
+            res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, byte_stream.next()) => {
+                match res {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(StreamError::Other(format!(
+                            "Connection stalled: no data received from {} for {}s. Your internet may have disconnected or the server stopped responding. Partial output was kept.",
+                            runtime.provider_id,
+                            STREAM_IDLE_TIMEOUT.as_secs()
+                        )));
+                    }
+                }
+            }
         };
 
         let Some(chunk_res) = next_chunk else {
             break;
         };
-        let chunk = chunk_res
-            .map_err(|e| redact_secret(&format!("Stream error: {e}"), runtime.api_key.as_deref()))?;
+        let chunk = chunk_res.map_err(|e| {
+            format_reqwest_error(
+                &e,
+                &format!("streaming response from {}", runtime.provider_id),
+                runtime.api_key.as_deref(),
+            )
+        })?;
         utf8_buf.extend_from_slice(&chunk);
 
         let text = match std::str::from_utf8(&utf8_buf) {
@@ -229,12 +246,31 @@ pub async fn stream_chat(
         };
 
         for payload in parser.push_str(&text) {
-            process_sse_payload(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
+            let (ended, had_content) =
+                process_sse_payload_ex(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
+            saw_stream_end |= ended;
+            saw_any_content |= had_content;
         }
     }
 
     for payload in parser.finish() {
-        process_sse_payload(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
+        let (ended, had_content) =
+            process_sse_payload_ex(&payload, &runtime.provider_id, &mut partial_tools, &tx)?;
+        saw_stream_end |= ended;
+        saw_any_content |= had_content;
+    }
+
+    if !saw_stream_end && (!utf8_buf.is_empty() || saw_any_content || !partial_tools.is_empty()) {
+        return Err(StreamError::Other(format!(
+            "Stream interrupted: connection to {} closed before the response finished (network drop or server reset). Partial output was kept.",
+            runtime.provider_id
+        )));
+    }
+    if !saw_stream_end && !saw_any_content && partial_tools.is_empty() {
+        return Err(StreamError::Other(format!(
+            "Empty response from {}: connection closed without sending any data (check your network, API key, or model availability).",
+            runtime.provider_id
+        )));
     }
 
     for (_, pt) in partial_tools {
@@ -259,20 +295,34 @@ pub async fn stream_chat(
     Ok(())
 }
 
+#[cfg(test)]
 fn process_sse_payload(
     payload: &str,
     provider_id: &str,
     partial_tools: &mut BTreeMap<usize, PartialToolCall>,
     tx: &mpsc::UnboundedSender<StreamDelta>,
 ) -> Result<(), StreamError> {
+    process_sse_payload_ex(payload, provider_id, partial_tools, tx).map(|_| ())
+}
+
+/// Returns `(saw_end_marker, emitted_content_or_tool)`.
+fn process_sse_payload_ex(
+    payload: &str,
+    provider_id: &str,
+    partial_tools: &mut BTreeMap<usize, PartialToolCall>,
+    tx: &mpsc::UnboundedSender<StreamDelta>,
+) -> Result<(bool, bool), StreamError> {
     let trimmed = payload.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return Ok(());
+    if trimmed.is_empty() {
+        return Ok((false, false));
+    }
+    if trimmed == "[DONE]" {
+        return Ok((true, false));
     }
 
     let val: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok((false, false)),
     };
 
     if let Some(err) = val.get("error") {
@@ -293,7 +343,7 @@ fn process_sse_payload(
     }
 
     if let Some(usage) = val.get("usage").filter(|u| !u.is_null()) {
-        let input_tokens = usage
+        let raw_input_tokens = usage
             .get("prompt_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
@@ -305,20 +355,41 @@ fn process_sse_payload(
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        if input_tokens > 0 || output_tokens > 0 || thinking_tokens > 0 {
+        let cache_read_tokens = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        // OpenAI-compatible APIs include `cached_tokens` inside `prompt_tokens`.
+        // Store uncached tokens in `input_tokens` so `total_tokens()` and `cache_hit_pct()`
+        // match Anthropic's semantics and never double-count cached reads.
+        let input_tokens = raw_input_tokens.saturating_sub(cache_read_tokens);
+        if input_tokens > 0 || output_tokens > 0 || thinking_tokens > 0 || cache_read_tokens > 0 {
             let _ = tx.send(StreamDelta::Usage(Usage {
                 input_tokens,
                 output_tokens,
                 thinking_tokens,
+                cache_read_tokens,
+                cache_creation_tokens: 0,
             }));
         }
     }
 
     let Some(choices) = val.get("choices").and_then(|c| c.as_array()) else {
-        return Ok(());
+        return Ok((false, false));
     };
 
+    let mut saw_end = false;
+    let mut saw_content = false;
+
     for choice in choices {
+        if choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .is_some()
+        {
+            saw_end = true;
+        }
         let Some(delta) = choice.get("delta") else {
             continue;
         };
@@ -329,18 +400,21 @@ fn process_sse_payload(
             .and_then(|v| v.as_str())
         {
             if !reasoning.is_empty() {
+                saw_content = true;
                 let _ = tx.send(StreamDelta::Thinking(reasoning.to_string()));
             }
         }
 
         if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
             if !content.is_empty() {
+                saw_content = true;
                 let _ = tx.send(StreamDelta::Text(content.to_string()));
             }
         }
 
         if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in tcs {
+                saw_content = true;
                 let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let entry = partial_tools.entry(idx).or_default();
                 if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
@@ -360,7 +434,7 @@ fn process_sse_payload(
         }
     }
 
-    Ok(())
+    Ok((saw_end, saw_content))
 }
 
 pub async fn fetch_models(
@@ -377,15 +451,12 @@ pub async fn fetch_models(
     let resp = req
         .send()
         .await
-        .map_err(|e| redact_secret(&format!("Connection failed: {e}"), api_key))?;
+        .map_err(|e| format_reqwest_error(&e, "fetching model list", api_key))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(redact_secret(
-            &format!("HTTP {status}: {}", extract_error_message(&body)),
-            api_key,
-        ));
+        return Err(format_http_error(status, &extract_error_message(&body), api_key));
     }
 
     let val: Value = resp
@@ -393,10 +464,16 @@ pub async fn fetch_models(
         .await
         .map_err(|e| format!("Invalid /models JSON: {e}"))?;
 
+    let is_google_openai = url.contains("generativelanguage.googleapis.com");
     let mut models = Vec::new();
     if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if let Some(raw_id) = item.get("id").and_then(|v| v.as_str()) {
+                let id = if is_google_openai {
+                    raw_id.strip_prefix("models/").unwrap_or(raw_id)
+                } else {
+                    raw_id
+                };
                 let label = item
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -471,5 +548,28 @@ mod tests {
         assert_eq!(partial[&0].id, "c1");
         assert_eq!(partial[&0].name, "Read");
         assert_eq!(partial[&0].arguments, r#"{"path":"src/main.rs"}"#);
+    }
+
+    #[test]
+    fn openai_cached_tokens_are_not_double_counted() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut partial = BTreeMap::new();
+        process_sse_payload(
+            r#"{"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":800}},"choices":[]}"#,
+            "openai",
+            &mut partial,
+            &tx,
+        )
+        .unwrap();
+        match rx.try_recv().unwrap() {
+            StreamDelta::Usage(u) => {
+                assert_eq!(u.input_tokens, 200);
+                assert_eq!(u.cache_read_tokens, 800);
+                assert_eq!(u.output_tokens, 50);
+                assert_eq!(u.cache_hit_pct(), Some(80));
+                assert_eq!(u.total_tokens(), 1050);
+            }
+            other => panic!("expected Usage delta, got {other:?}"),
+        }
     }
 }

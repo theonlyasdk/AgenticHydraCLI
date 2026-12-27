@@ -78,6 +78,87 @@ pub fn scrub_secrets(input: &str) -> (String, usize) {
     (out, count)
 }
 
+fn streamer_rules() -> &'static [ScrubRule] {
+    static RULES: OnceLock<Vec<ScrubRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        vec![
+            // Upstream cloud account / org / tenant / project IDs in HTTP error responses
+            // e.g. NVIDIA NVCF: "Not found for account 'Si8XKGx...'"
+            ScrubRule {
+                re: Regex::new(
+                    r"(?i)\b(account|account_id|org|organization|org_id|tenant|tenant_id|project|project_id|workspace|workspace_id|user|user_id)(['\x22]?\s*[:=]?\s*)(['\x22])[A-Za-z0-9._-]{8,}(['\x22])",
+                )
+                .unwrap(),
+                replacement: "${1}${2}${3}[REDACTED]${4}",
+            },
+            // Windows user profile path: C:\Users\<name>\...
+            ScrubRule {
+                re: Regex::new(r"(?i)([A-Z]:\\Users\\)[^\\/\s]+").unwrap(),
+                replacement: "${1}***",
+            },
+            // Windows forward-slash user path: C:/Users/<name>/...
+            ScrubRule {
+                re: Regex::new(r"(?i)([A-Z]:/Users/)[^\\/\s]+").unwrap(),
+                replacement: "${1}***",
+            },
+            // macOS / Linux home directory paths
+            ScrubRule {
+                re: Regex::new(r"(/Users/)[^/\s]+").unwrap(),
+                replacement: "${1}***",
+            },
+            ScrubRule {
+                re: Regex::new(r"(/home/)[^/\s]+").unwrap(),
+                replacement: "${1}***",
+            },
+        ]
+    })
+}
+
+/// Redacts secrets, cloud account/org IDs, and OS usernames in paths for safe screen sharing / streaming.
+pub fn redact_for_streamer(input: &str) -> String {
+    let (mut out, _) = scrub_secrets(input);
+    for rule in streamer_rules() {
+        let replaced = rule.re.replace_all(&out, rule.replacement);
+        out = replaced.into_owned();
+    }
+    out
+}
+
+/// Masks OS usernames in a filesystem path when `streamer_mode` is enabled.
+pub fn redact_path_for_display(path: &str, streamer_mode: bool) -> String {
+    if !streamer_mode {
+        return path.to_string();
+    }
+    let mut out = path.to_string();
+    // Skip rule 0 (cloud account IDs); apply path rules only.
+    for rule in &streamer_rules()[1..] {
+        let replaced = rule.re.replace_all(&out, rule.replacement);
+        out = replaced.into_owned();
+    }
+    out
+}
+
+/// Redacts custom/private provider URLs when `streamer_mode` is enabled,
+/// keeping well-known public preset hosts and localhost readable.
+pub fn redact_url_for_display(url: &str, is_default_preset_url: bool, streamer_mode: bool) -> String {
+    if !streamer_mode || is_default_preset_url {
+        return url.to_string();
+    }
+    let lower = url.to_lowercase();
+    if lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("https://127.0.0.1")
+    {
+        return url.to_string();
+    }
+    if let Some((scheme, _)) = url.split_once("://") {
+        format!("{scheme}://[REDACTED]")
+    } else {
+        "[REDACTED]".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +189,33 @@ mod tests {
         assert_eq!(count, 2);
         assert!(clean.contains("Bearer [REDACTED]"));
         assert!(clean.contains("[REDACTED PRIVATE KEY]"));
+    }
+
+    #[test]
+    fn streamer_mode_redacts_account_ids_and_user_paths() {
+        let err = "Function 'ee47df99-c92b-4dc9-b3a7-f3fb0f087b73': Not found for account 'Si8XKGxDop4JA7ADo7wxVBsmZsOWe0evO-XrUYznaJA' in C:\\Users\\Alice\\repo and /home/bob/app";
+        let clean = redact_for_streamer(err);
+        assert!(clean.contains("account '[REDACTED]'"));
+        assert!(!clean.contains("Si8XKGxDop4JA7ADo7wxVBsmZsOWe0evO-XrUYznaJA"));
+        assert!(clean.contains(r"C:\Users\***\repo"));
+        assert!(clean.contains("/home/***/app"));
+        assert!(!clean.contains("Alice"));
+        assert!(!clean.contains("bob"));
+    }
+
+    #[test]
+    fn streamer_url_keeps_default_and_local_but_masks_custom() {
+        assert_eq!(
+            redact_url_for_display("https://integrate.api.nvidia.com/v1", true, true),
+            "https://integrate.api.nvidia.com/v1"
+        );
+        assert_eq!(
+            redact_url_for_display("http://localhost:11434/v1", false, true),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            redact_url_for_display("https://my-private-proxy.corp.example/v1", false, true),
+            "https://[REDACTED]"
+        );
     }
 }

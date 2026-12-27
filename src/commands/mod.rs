@@ -20,7 +20,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/model",
-        description: "Switch active model with live search & fetch",
+        description: "Switch, live-test (/model test) & hide broken models",
         aliases: &["/models"],
     },
     SlashCommand {
@@ -50,8 +50,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/compact",
-        description: "Compact older conversation turns to save context",
+        description: "Compact older turns via fast model (/compact fast for local)",
         aliases: &[],
+    },
+    SlashCommand {
+        name: "/find",
+        description: "Search transcript or jump to earlier prompts (Ctrl+F)",
+        aliases: &["/search"],
+    },
+    SlashCommand {
+        name: "/enhance",
+        description: "Sharpen the draft prompt in the composer (Alt+E)",
+        aliases: &["/polish"],
     },
     SlashCommand {
         name: "/plan",
@@ -132,6 +142,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "/init",
         description: "Generate a starter HYDRA.md project memory file",
         aliases: &[],
+    },
+    SlashCommand {
+        name: "/skills",
+        description: "List & reload progressive .agents/skills/*/SKILL.md packs",
+        aliases: &["/skill"],
     },
     SlashCommand {
         name: "/palette",

@@ -1,11 +1,41 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+struct PooledMcpConn {
+    child: Child,
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+}
+
+fn mcp_pool() -> &'static AsyncMutex<HashMap<String, Arc<AsyncMutex<PooledMcpConn>>>> {
+    static POOL: OnceLock<AsyncMutex<HashMap<String, Arc<AsyncMutex<PooledMcpConn>>>>> =
+        OnceLock::new();
+    POOL.get_or_init(|| AsyncMutex::new(HashMap::new()))
+}
+
+fn next_mcp_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(10);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn server_pool_key(cfg: &McpServerConfig) -> String {
+    let env_key: String = cfg
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    format!("{}|{}|{}|{}", cfg.name, cfg.command, cfg.args.join("\0"), env_key)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -204,27 +234,75 @@ pub async fn probe_mcp_server(cfg: McpServerConfig) -> McpServerStatus {
     }
 }
 
-/// Calls an MCP tool via JSON-RPC 2.0 `tools/call` over stdio and flattens text/JSON content blocks.
+/// Calls an MCP tool via a persistent pooled stdio connection (reconnecting once if the server died).
 pub async fn call_mcp_tool(
     cfg: &McpServerConfig,
     tool_name: &str,
     arguments: &Value,
 ) -> Result<String, String> {
-    let (mut child, mut stdin, mut reader) = spawn_and_init(cfg).await?;
-    let call_req = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
-        }
-    });
-    send_json_line(&mut stdin, &call_req).await?;
-    let resp = read_response_for_id(&mut reader, 3, Duration::from_secs(30)).await;
-    let _ = child.kill().await;
+    let key = server_pool_key(cfg);
+    let mut last_err = String::new();
 
-    let val = resp?;
+    for attempt in 0..2 {
+        let conn_arc = {
+            let mut pool = mcp_pool().lock().await;
+            if let Some(existing) = pool.get(&key) {
+                Arc::clone(existing)
+            } else {
+                let (child, stdin, reader) = spawn_and_init(cfg).await?;
+                let arc = Arc::new(AsyncMutex::new(PooledMcpConn {
+                    child,
+                    stdin,
+                    reader,
+                }));
+                pool.insert(key.clone(), Arc::clone(&arc));
+                arc
+            }
+        };
+
+        let call_id = next_mcp_id();
+        let call_req = json!({
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        });
+
+        let io_res = {
+            let mut conn = conn_arc.lock().await;
+            match send_json_line(&mut conn.stdin, &call_req).await {
+                Ok(()) => read_response_for_id(&mut conn.reader, call_id, Duration::from_secs(30)).await,
+                Err(e) => Err(e),
+            }
+        };
+
+        match io_res {
+            Ok(val) => return flatten_mcp_call_response(&val),
+            Err(err) => {
+                // Evict stale/broken process and reconnect once transparently.
+                let removed = {
+                    let mut pool = mcp_pool().lock().await;
+                    pool.remove(&key)
+                };
+                if let Some(stale) = removed {
+                    let mut conn = stale.lock().await;
+                    let _ = conn.child.kill().await;
+                }
+                last_err = err;
+                if attempt == 0 {
+                    continue;
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+fn flatten_mcp_call_response(val: &Value) -> Result<String, String> {
     if let Some(err_msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
         return Err(err_msg.to_string());
     }

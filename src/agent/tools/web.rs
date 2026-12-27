@@ -4,6 +4,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::agent::llm::{format_http_error, format_reqwest_error};
 use crate::agent::tools::ToolExecutionOutput;
 
 const MAX_FETCH_BYTES: usize = 256 * 1024;
@@ -29,7 +30,13 @@ pub async fn web_fetch(args: &Value) -> ToolExecutionOutput {
     let client = build_web_client();
     let resp = match client.get(raw_url).send().await {
         Ok(r) => r,
-        Err(e) => return ToolExecutionOutput::err(format!("Fetch failed: {e}")),
+        Err(e) => {
+            return ToolExecutionOutput::err(format_reqwest_error(
+                &e,
+                &format!("fetching {raw_url}"),
+                None,
+            ));
+        }
     };
 
     let status = resp.status();
@@ -41,12 +48,22 @@ pub async fn web_fetch(args: &Value) -> ToolExecutionOutput {
         .to_lowercase();
 
     if !status.is_success() {
-        return ToolExecutionOutput::err(format!("HTTP {status} fetching {raw_url}"));
+        return ToolExecutionOutput::err(format_http_error(
+            status,
+            &format!("fetching {raw_url}"),
+            None,
+        ));
     }
 
     let bytes = match resp.bytes().await {
         Ok(b) => b,
-        Err(e) => return ToolExecutionOutput::err(format!("Failed reading body: {e}")),
+        Err(e) => {
+            return ToolExecutionOutput::err(format_reqwest_error(
+                &e,
+                &format!("reading response body from {raw_url}"),
+                None,
+            ));
+        }
     };
     let clipped = if bytes.len() > MAX_FETCH_BYTES {
         &bytes[..MAX_FETCH_BYTES]
@@ -93,14 +110,30 @@ pub async fn web_search(args: &Value) -> ToolExecutionOutput {
     let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
     let resp = match client.get(&url).send().await {
         Ok(r) => r,
-        Err(e) => return ToolExecutionOutput::err(format!("Search request failed: {e}")),
+        Err(e) => {
+            return ToolExecutionOutput::err(format_reqwest_error(
+                &e,
+                &format!("searching the web for \"{query}\""),
+                None,
+            ));
+        }
     };
     if !resp.status().is_success() {
-        return ToolExecutionOutput::err(format!("Search returned HTTP {}", resp.status()));
+        return ToolExecutionOutput::err(format_http_error(
+            resp.status(),
+            &format!("searching for \"{query}\""),
+            None,
+        ));
     }
     let body = match resp.text().await {
         Ok(t) => t,
-        Err(e) => return ToolExecutionOutput::err(format!("Failed reading search response: {e}")),
+        Err(e) => {
+            return ToolExecutionOutput::err(format_reqwest_error(
+                &e,
+                "reading search response",
+                None,
+            ));
+        }
     };
 
     let results = parse_ddg_results(&body, max_results);

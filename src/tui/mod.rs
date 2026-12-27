@@ -6,6 +6,8 @@ pub mod syntax;
 pub mod text_util;
 pub mod theme;
 pub mod widgets;
+mod input;
+pub use input::handle_crossterm_event;
 
 use std::io::{stdout, BufWriter, Stdout, Write};
 use std::time::{Duration, Instant};
@@ -14,8 +16,7 @@ use anyhow::Result;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as CrosstermEvent, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    EventStream,
 };
 use crossterm::style::ResetColor;
 use crossterm::terminal::{
@@ -29,22 +30,19 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::{Frame, Terminal};
 use tokio::sync::mpsc;
 
-use crate::app::{ActiveModal, App, ProviderField, ViewMode};
-use crate::config::providers::PROVIDER_PRESETS;
-use crate::events::{AppEvent, PermissionDecision};
-use crate::tui::widgets::composer::{composer_height, render_composer, MAX_DROPDOWN_VISIBLE};
-use crate::tui::widgets::config_modal::{
-    cycle_setting, filtered_settings, render_config_modal, render_help_modal,
-};
+use crate::app::{ActiveModal, App, ViewMode};
+use crate::events::AppEvent;
+use crate::tui::widgets::composer::{composer_height, render_composer};
+use crate::tui::widgets::config_modal::{render_config_modal, render_help_modal};
 use crate::tui::widgets::header::{render_compact_header, render_startup_box};
 use crate::tui::widgets::model_modal::render_model_modal;
 use crate::tui::widgets::overlays::{
-    build_palette_entries, render_btw_popup, render_context_modal, render_diff_modal,
-    render_palette_modal, render_sessions_modal, render_tasks_modal, PaletteAction,
+    render_btw_popup, render_context_modal, render_diff_modal, render_palette_modal,
+    render_sessions_modal, render_tasks_modal,
 };
 use crate::tui::widgets::overlays2::{
-    render_commit_modal, render_mcp_modal, render_plan_modal, render_rewind_modal,
-    render_split_pane, render_usage_modal,
+    render_commit_modal, render_find_modal, render_mcp_modal, render_plan_modal,
+    render_rewind_modal, render_split_pane, render_usage_modal,
 };
 use crate::tui::widgets::permission_bar::render_permission_bar;
 use crate::tui::widgets::provider_modal::render_provider_modal;
@@ -170,6 +168,7 @@ pub fn draw_frame(frame: &mut Frame, app: &mut App, cache: &mut TranscriptCache)
         ActiveModal::Plan => render_plan_modal(frame, area, app),
         ActiveModal::Rewind => render_rewind_modal(frame, area, app),
         ActiveModal::Mcp => render_mcp_modal(frame, area, app),
+        ActiveModal::Find => render_find_modal(frame, area, app),
     }
 
     // Floating `/btw` popup stays visible even over active chat
@@ -198,19 +197,36 @@ pub async fn run_loop(
             dirty = false;
         }
 
+        if app.exit_requested {
+            if !app.is_working {
+                app.should_quit = true;
+            } else if let Some(deadline) = app.exit_deadline {
+                if Instant::now() >= deadline {
+                    app.finish_interrupted_turn_and_persist();
+                    app.should_quit = true;
+                }
+            }
+        }
+
         if app.should_quit {
             break;
         }
 
-        let wake_after = app
+        let mut wake_after = app
             .anim
             .next_wake_delay(app.is_working, app.modal != ActiveModal::None);
+        if app.exit_requested {
+            if let Some(deadline) = app.exit_deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                wake_after = wake_after.min(rem.max(Duration::from_millis(16)));
+            }
+        }
         let sleep = tokio::time::sleep(wake_after);
         tokio::pin!(sleep);
 
         tokio::select! {
             _ = &mut sleep => {
-                if app.anim.advance(Instant::now(), app.is_working) {
+                if app.anim.advance(Instant::now(), app.is_working) || app.is_working {
                     dirty = true;
                 }
             }
@@ -281,818 +297,53 @@ fn dispatch_app_event(app: &mut App, ev: AppEvent) {
                 ));
             }
         }
-    }
-}
-
-pub fn handle_crossterm_event(app: &mut App, ev: CrosstermEvent) {
-    match ev {
-        CrosstermEvent::Key(key) => {
-            // Crucial Windows ConPTY fix: ignore key release events so chars never double-fire
-            if key.kind == KeyEventKind::Release {
-                return;
-            }
-            handle_key(app, key);
-        }
-        CrosstermEvent::Paste(text) => {
-            handle_paste(app, &text);
-        }
-        CrosstermEvent::Mouse(mouse) => match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                app.scroll_from_bottom = (app.scroll_from_bottom + 3).min(app.max_scroll);
-            }
-            MouseEventKind::ScrollDown => {
-                app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(3);
-            }
-            MouseEventKind::Down(crossterm::event::MouseButton::Left) if app.modal == ActiveModal::None => {
-                // Click-to-expand media attachment strip
-                if app.media_strip_row == Some(mouse.row) && !app.pending_images.is_empty() {
-                    app.media_expanded = !app.media_expanded;
-                } else if let Some(&(_, item_id)) = app.click_rows.iter().find(|(r, _)| *r == mouse.row) {
-                    app.toggle_item_by_id(item_id);
-                }
-            }
-            _ => {}
-        },
-        CrosstermEvent::Resize(_, _) => {}
-        _ => {}
-    }
-}
-
-fn handle_paste(app: &mut App, text: &str) {
-    let clean = text.replace("\r\n", "\n").replace('\r', "\n");
-    match app.modal {
-        ActiveModal::None => {
-            if let Some(img) = crate::tui::clipboard::try_load_image_file(&clean, app.next_image_id) {
-                app.attach_image(img);
+        AppEvent::CompactFinished {
+            compacted,
+            before,
+            after,
+            used_llm,
+        } => {
+            if after >= before {
+                app.log_slash_echo("/compact", "Nothing to compact yet.");
             } else {
-                app.composer.insert_str(&clean);
-            }
-        }
-        ActiveModal::Providers => {
-            let single = clean.replace('\n', "");
-            match app.provider_modal.field {
-                ProviderField::ApiKey => {
-                    app.provider_modal.api_key_input.push_str(&single);
-                    app.provider_modal.dirty_key = true;
-                }
-                ProviderField::BaseUrl => app.provider_modal.base_url_input.push_str(&single),
-                ProviderField::Model => app.provider_modal.model_input.push_str(&single),
-            }
-        }
-        ActiveModal::Models => {
-            app.model_modal.query.push_str(&clean.replace('\n', ""));
-            app.model_modal.selected_idx = 0;
-        }
-        ActiveModal::Config => {
-            app.config_search.push_str(&clean.replace('\n', ""));
-            app.config_selected_idx = 0;
-        }
-        _ => {}
-    }
-}
-
-fn handle_key(app: &mut App, key: KeyEvent) {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-
-    // Inline permission prompt intercepts y/a/n/esc when visible
-    if app.pending_permission.is_some() && app.modal == ActiveModal::None {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                app.respond_permission(PermissionDecision::AllowOnce);
-                return;
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                app.respond_permission(PermissionDecision::AllowSession);
-                return;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                app.respond_permission(PermissionDecision::Deny);
-                return;
-            }
-            _ => return,
-        }
-    }
-
-    // Global Ctrl+C handling
-    if ctrl && key.code == KeyCode::Char('c') {
-        if app.is_working {
-            app.cancel_turn();
-            return;
-        }
-        if app.modal != ActiveModal::None {
-            app.close_modal();
-            return;
-        }
-        let now = Instant::now();
-        if let Some(prev) = app.last_ctrl_c {
-            if now.duration_since(prev) < Duration::from_secs(2) {
-                app.should_quit = true;
-                return;
-            }
-        }
-        app.last_ctrl_c = Some(now);
-        app.anim.show_toast(
-            "Press Ctrl+C again to exit",
-            crate::tui::anim::ToastLevel::Warn,
-            Duration::from_secs(2),
-        );
-        return;
-    }
-
-    // Modal key routers
-    match app.modal {
-        ActiveModal::Providers => {
-            handle_providers_key(app, key, ctrl);
-            return;
-        }
-        ActiveModal::Models => {
-            handle_models_key(app, key, ctrl);
-            return;
-        }
-        ActiveModal::Config => {
-            handle_config_key(app, key);
-            return;
-        }
-        ActiveModal::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                app.close_modal();
-            }
-            return;
-        }
-        ActiveModal::Sessions => {
-            handle_sessions_key(app, key, ctrl);
-            return;
-        }
-        ActiveModal::Diff => {
-            handle_diff_key(app, key);
-            return;
-        }
-        ActiveModal::Tasks => {
-            handle_tasks_key(app, key);
-            return;
-        }
-        ActiveModal::Context => {
-            if key.code == KeyCode::Esc {
-                app.close_modal();
-            } else if matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
-                app.prune_tool_outputs();
-            }
-            return;
-        }
-        ActiveModal::Palette => {
-            handle_palette_key(app, key, ctrl);
-            return;
-        }
-        ActiveModal::Usage => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                app.close_modal();
-            }
-            return;
-        }
-        ActiveModal::Commit => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter => app.execute_staged_commit(),
-                KeyCode::Char('s') | KeyCode::Char('S') => app.stage_all_and_draft_commit(),
-                KeyCode::Char('r') | KeyCode::Char('R') => app.start_commit_draft(),
-                _ => {}
-            }
-            return;
-        }
-        ActiveModal::Plan => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Enter if !app.plan_steps.is_empty() => {
-                    let checklist: String = app
-                        .plan_steps
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (s, _))| format!("{}. {s}", i + 1))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    app.config.permission_mode = crate::config::PermissionMode::Auto;
-                    app.modal = ActiveModal::None;
-                    app.send_programmatic_prompt(format!(
-                        "Plan approved! Execute these steps now:\n{checklist}"
-                    ));
-                }
-                _ => {}
-            }
-            return;
-        }
-        ActiveModal::Rewind => {
-            let len = app.checkpoints.len();
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Up if len > 0 => {
-                    app.rewind_selected = if app.rewind_selected == 0 { len - 1 } else { app.rewind_selected - 1 };
-                }
-                KeyCode::Down if len > 0 => {
-                    app.rewind_selected = (app.rewind_selected + 1) % len;
-                }
-                KeyCode::Enter if len > 0 => {
-                    let idx = app.rewind_selected.min(len - 1);
-                    app.rewind_to_checkpoint(idx);
-                }
-                KeyCode::Char('f') | KeyCode::Char('F') if len > 0 => {
-                    let idx = app.rewind_selected.min(len - 1);
-                    app.fork_current_session(Some(idx));
-                }
-                _ => {}
-            }
-            return;
-        }
-        ActiveModal::Mcp => {
-            match key.code {
-                KeyCode::Esc => app.close_modal(),
-                KeyCode::Char('r') | KeyCode::Char('R') => app.trigger_mcp_probe(),
-                _ => {}
-            }
-            return;
-        }
-        ActiveModal::None => {}
-    }
-
-    // Global shortcuts when no modal is open
-    if alt && key.code == KeyCode::Char('v') {
-        app.toggle_verbosity();
-        return;
-    }
-
-    if alt && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q')) {
-        app.pop_queued_message();
-        return;
-    }
-
-    if ctrl {
-        match key.code {
-            KeyCode::Char('y') => {
-                app.copy_last_assistant();
-                return;
-            }
-            KeyCode::Char('k') => {
-                app.open_palette_modal();
-                return;
-            }
-            KeyCode::Char('v') => {
-                // Smart Ctrl+V: attach clipboard image if present, otherwise toggle verbosity
-                if let Some(img) = crate::tui::clipboard::try_read_clipboard_image(app.next_image_id) {
-                    app.attach_image(img);
-                } else {
-                    app.toggle_verbosity();
-                }
-                return;
-            }
-            KeyCode::Char('x') => {
-                app.remove_last_image();
-                return;
-            }
-            KeyCode::Char('o') => {
-                app.toggle_expand_all_or_latest();
-                return;
-            }
-            KeyCode::Char('p') => {
-                app.open_providers_modal(None);
-                return;
-            }
-            KeyCode::Char('l') => {
-                app.execute_slash("/clear");
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    if key.code == KeyCode::BackTab || (shift && key.code == KeyCode::Tab) {
-        app.cycle_permission_mode();
-        return;
-    }
-
-    // Composer & dropdown keys
-    match key.code {
-        KeyCode::Esc => {
-            if app.btw.is_some() {
-                app.btw = None;
-            } else if app.is_working {
-                app.cancel_turn();
-            } else if app.composer.slash_dropdown_open() || app.cd_dropdown_open() {
-                app.composer.clear();
-                app.cd_selected = 0;
-                app.cd_scroll = 0;
-            } else if app.at_dropdown_open() {
-                if let Some((at_pos, cursor, _)) = app.active_at_span() {
-                    app.composer.text.drain(at_pos..cursor);
-                    app.composer.cursor = at_pos;
-                }
-            }
-        }
-        KeyCode::Up => {
-            if app.composer.slash_dropdown_open() {
-                app.composer.slash_prev(MAX_DROPDOWN_VISIBLE);
-            } else if app.cd_dropdown_open() {
-                let len = app.cd_completions().len();
-                if len > 0 {
-                    app.cd_selected = if app.cd_selected == 0 {
-                        len - 1
-                    } else {
-                        app.cd_selected - 1
-                    };
-                    if app.cd_selected < app.cd_scroll {
-                        app.cd_scroll = app.cd_selected;
-                    } else if app.cd_selected >= app.cd_scroll + MAX_DROPDOWN_VISIBLE {
-                        app.cd_scroll = app.cd_selected + 1 - MAX_DROPDOWN_VISIBLE;
-                    }
-                }
-            } else if app.at_dropdown_open() {
-                let len = app.filtered_at_files().len();
-                if len > 0 {
-                    app.at_selected = if app.at_selected == 0 {
-                        len - 1
-                    } else {
-                        app.at_selected - 1
-                    };
-                    if app.at_selected < app.at_scroll {
-                        app.at_scroll = app.at_selected;
-                    } else if app.at_selected >= app.at_scroll + MAX_DROPDOWN_VISIBLE {
-                        app.at_scroll = app.at_selected + 1 - MAX_DROPDOWN_VISIBLE;
-                    }
-                }
-            } else if !app.composer.history.is_empty() {
-                let next_idx = match app.composer.history_idx {
-                    None => {
-                        app.composer.history_draft = app.composer.text.clone();
-                        app.composer.history.len() - 1
-                    }
-                    Some(0) => 0,
-                    Some(i) => i - 1,
-                };
-                app.composer.history_idx = Some(next_idx);
-                app.composer.text = app.composer.history[next_idx].clone();
-                app.composer.cursor = app.composer.text.len();
-            }
-        }
-        KeyCode::Down => {
-            if app.composer.slash_dropdown_open() {
-                app.composer.slash_next(MAX_DROPDOWN_VISIBLE);
-            } else if app.cd_dropdown_open() {
-                let len = app.cd_completions().len();
-                if len > 0 {
-                    app.cd_selected = (app.cd_selected + 1) % len;
-                    if app.cd_selected < app.cd_scroll {
-                        app.cd_scroll = app.cd_selected;
-                    } else if app.cd_selected >= app.cd_scroll + MAX_DROPDOWN_VISIBLE {
-                        app.cd_scroll = app.cd_selected + 1 - MAX_DROPDOWN_VISIBLE;
-                    }
-                }
-            } else if app.at_dropdown_open() {
-                let len = app.filtered_at_files().len();
-                if len > 0 {
-                    app.at_selected = (app.at_selected + 1) % len;
-                    if app.at_selected < app.at_scroll {
-                        app.at_scroll = app.at_selected;
-                    } else if app.at_selected >= app.at_scroll + MAX_DROPDOWN_VISIBLE {
-                        app.at_scroll = app.at_selected + 1 - MAX_DROPDOWN_VISIBLE;
-                    }
-                }
-            } else if let Some(idx) = app.composer.history_idx {
-                if idx + 1 < app.composer.history.len() {
-                    let ni = idx + 1;
-                    app.composer.history_idx = Some(ni);
-                    app.composer.text = app.composer.history[ni].clone();
-                } else {
-                    app.composer.history_idx = None;
-                    app.composer.text = std::mem::take(&mut app.composer.history_draft);
-                }
-                app.composer.cursor = app.composer.text.len();
-            }
-        }
-        KeyCode::Tab => {
-            if app.composer.slash_dropdown_open() {
-                let matches = app.composer.filtered_slash();
-                if let Some(cmd) = matches.get(app.composer.slash_selected) {
-                    app.composer.text = format!("{} ", cmd.name);
-                    app.composer.cursor = app.composer.text.len();
-                    app.cd_selected = 0;
-                    app.cd_scroll = 0;
-                }
-            } else if app.cd_dropdown_open() {
-                app.complete_selected_cd();
-            } else if app.at_dropdown_open() {
-                app.insert_selected_at_file();
-            }
-        }
-        KeyCode::Enter => {
-            if shift || alt {
-                app.composer.insert_char('\n');
-            } else {
-                app.submit_composer();
-            }
-        }
-        KeyCode::PageUp => {
-            app.scroll_from_bottom = (app.scroll_from_bottom + 10).min(app.max_scroll);
-        }
-        KeyCode::PageDown => {
-            app.scroll_from_bottom = app.scroll_from_bottom.saturating_sub(10);
-        }
-        KeyCode::End if ctrl => {
-            app.scroll_from_bottom = 0;
-        }
-        KeyCode::Home if !ctrl => app.composer.move_home(),
-        KeyCode::End if !ctrl => app.composer.move_end(),
-        KeyCode::Left => app.composer.move_left(),
-        KeyCode::Right => app.composer.move_right(),
-        KeyCode::Backspace => {
-            app.composer.backspace();
-            if app.cd_dropdown_open() {
-                app.cd_selected = 0;
-                app.cd_scroll = 0;
-            }
-        }
-        KeyCode::Delete => app.composer.delete(),
-        KeyCode::Char('?') if app.composer.text.is_empty() => {
-            app.execute_slash("/help");
-        }
-        KeyCode::Char(ch) if !ctrl && !alt => {
-            app.composer.insert_char(ch);
-            if app.cd_dropdown_open() {
-                app.cd_selected = 0;
-                app.cd_scroll = 0;
-            }
-            if app.at_dropdown_open() {
-                app.at_selected = 0;
-                app.at_scroll = 0;
-            }
-        }
-        _ => {}
-    }
-}
-
-fn handle_providers_key(app: &mut App, key: KeyEvent, ctrl: bool) {
-    if ctrl {
-        match key.code {
-            KeyCode::Char('r') => {
-                app.provider_modal.reveal_key = !app.provider_modal.reveal_key;
-                return;
-            }
-            KeyCode::Char('t') => {
-                app.trigger_provider_test();
-                return;
-            }
-            KeyCode::Char('f') => {
-                app.trigger_fetch_models(false);
-                return;
-            }
-            KeyCode::Char('d') => {
-                app.delete_provider_key();
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    match key.code {
-        KeyCode::Esc => {
-            if app.provider_modal.model_picker_open {
-                app.provider_modal.model_picker_open = false;
-            } else {
-                app.close_modal();
-            }
-        }
-        KeyCode::Left => {
-            let len = PROVIDER_PRESETS.len();
-            app.provider_modal.selected_idx = if app.provider_modal.selected_idx == 0 {
-                len - 1
-            } else {
-                app.provider_modal.selected_idx - 1
-            };
-            app.provider_modal.load_selected(&app.config);
-        }
-        KeyCode::Right => {
-            app.provider_modal.selected_idx =
-                (app.provider_modal.selected_idx + 1) % PROVIDER_PRESETS.len();
-            app.provider_modal.load_selected(&app.config);
-        }
-        KeyCode::Tab => {
-            app.provider_modal.field = app.provider_modal.field.next();
-            app.provider_modal.model_picker_open = false;
-        }
-        KeyCode::BackTab => {
-            app.provider_modal.field = app.provider_modal.field.prev();
-            app.provider_modal.model_picker_open = false;
-        }
-        KeyCode::Up => {
-            if app.provider_modal.model_picker_open {
-                let len = app.provider_modal.available_models().len();
-                if len > 0 {
-                    app.provider_modal.model_picker_idx = if app.provider_modal.model_picker_idx == 0 {
-                        len - 1
-                    } else {
-                        app.provider_modal.model_picker_idx - 1
-                    };
-                }
-            } else {
-                app.provider_modal.field = app.provider_modal.field.prev();
-            }
-        }
-        KeyCode::Down => {
-            if app.provider_modal.model_picker_open {
-                let len = app.provider_modal.available_models().len();
-                if len > 0 {
-                    app.provider_modal.model_picker_idx =
-                        (app.provider_modal.model_picker_idx + 1) % len;
-                }
-            } else {
-                app.provider_modal.field = app.provider_modal.field.next();
-            }
-        }
-        KeyCode::Enter => {
-            if app.provider_modal.model_picker_open {
-                let models = app.provider_modal.available_models();
-                if let Some(m) = models.get(app.provider_modal.model_picker_idx) {
-                    app.provider_modal.model_input = m.clone();
-                }
-                app.provider_modal.model_picker_open = false;
-            } else {
-                app.save_provider_modal();
-            }
-        }
-        KeyCode::Backspace => match app.provider_modal.field {
-            ProviderField::ApiKey => {
-                app.provider_modal.api_key_input.pop();
-                app.provider_modal.dirty_key = true;
-            }
-            ProviderField::BaseUrl => {
-                app.provider_modal.base_url_input.pop();
-            }
-            ProviderField::Model => {
-                app.provider_modal.model_input.pop();
-                app.provider_modal.model_picker_idx = 0;
-            }
-        },
-        KeyCode::Char(ch) if !ctrl => match app.provider_modal.field {
-            ProviderField::ApiKey => {
-                app.provider_modal.api_key_input.push(ch);
-                app.provider_modal.dirty_key = true;
-            }
-            ProviderField::BaseUrl => {
-                app.provider_modal.base_url_input.push(ch);
-            }
-            ProviderField::Model => {
-                app.provider_modal.model_input.push(ch);
-                app.provider_modal.model_picker_idx = 0;
-            }
-        },
-        _ => {}
-    }
-}
-
-fn handle_models_key(app: &mut App, key: KeyEvent, ctrl: bool) {
-    if ctrl && key.code == KeyCode::Char('f') {
-        app.trigger_fetch_models(true);
-        return;
-    }
-
-    match key.code {
-        KeyCode::Esc => app.close_modal(),
-        KeyCode::Up => {
-            let len = app.filtered_model_modal().len();
-            if len > 0 {
-                app.model_modal.selected_idx = if app.model_modal.selected_idx == 0 {
-                    len - 1
-                } else {
-                    app.model_modal.selected_idx - 1
-                };
-            }
-        }
-        KeyCode::Down => {
-            let len = app.filtered_model_modal().len();
-            if len > 0 {
-                app.model_modal.selected_idx = (app.model_modal.selected_idx + 1) % len;
-            }
-        }
-        KeyCode::Enter => {
-            let list = app.filtered_model_modal();
-            let chosen = list
-                .get(app.model_modal.selected_idx)
-                .cloned()
-                .or_else(|| {
-                    let q = app.model_modal.query.trim();
-                    if q.is_empty() { None } else { Some(q.to_string()) }
-                });
-            if let Some(model) = chosen {
-                let pid = app.config.active_provider.clone();
-                app.config.set_provider_model(&pid, model.clone());
-                let _ = app.config.save();
+                app.history = compacted;
+                app.context_tokens = after;
+                let mode = if used_llm { "LLM" } else { "fast" };
+                app.log_slash_echo(
+                    "/compact",
+                    format!("Compacted context ({mode}): {before} → {after} est. tokens"),
+                );
                 app.anim.show_toast(
-                    format!("Model → {model}"),
+                    format!("Compacted ({mode}): {before} → {after}"),
                     crate::tui::anim::ToastLevel::Success,
                     Duration::from_secs(2),
                 );
-                app.close_modal();
             }
         }
-        KeyCode::Backspace => {
-            app.model_modal.query.pop();
-            app.model_modal.selected_idx = 0;
-        }
-        KeyCode::Char(ch) if !ctrl => {
-            app.model_modal.query.push(ch);
-            app.model_modal.selected_idx = 0;
-        }
-        _ => {}
-    }
-}
-
-fn handle_config_key(app: &mut App, key: KeyEvent) {
-    let items = filtered_settings(&app.config_search);
-    let len = items.len();
-    match key.code {
-        KeyCode::Esc => {
-            if !app.config_search.is_empty() {
-                app.config_search.clear();
-                app.config_selected_idx = 0;
-            } else {
-                app.close_modal();
-            }
-        }
-        KeyCode::Up => {
-            if len > 0 {
-                app.config_selected_idx = if app.config_selected_idx == 0 {
-                    len - 1
-                } else {
-                    app.config_selected_idx - 1
-                };
-            }
-        }
-        KeyCode::Down => {
-            if len > 0 {
-                app.config_selected_idx = (app.config_selected_idx + 1) % len;
-            }
-        }
-        KeyCode::Left => {
-            if let Some(item) = items.get(app.config_selected_idx) {
-                cycle_setting(app, item.id, false);
-            }
-        }
-        KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
-            if let Some(item) = items.get(app.config_selected_idx) {
-                cycle_setting(app, item.id, true);
-            }
-        }
-        KeyCode::Backspace => {
-            app.config_search.pop();
-            app.config_selected_idx = 0;
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.config_search.push(ch);
-            app.config_selected_idx = 0;
-        }
-        _ => {}
-    }
-}
-
-fn handle_sessions_key(app: &mut App, key: KeyEvent, ctrl: bool) {
-    if ctrl && key.code == KeyCode::Char('d') {
-        app.delete_selected_session();
-        return;
-    }
-    let len = app.filtered_sessions().len();
-    match key.code {
-        KeyCode::Esc => app.close_modal(),
-        KeyCode::Up => {
-            if len > 0 {
-                app.sessions_selected = if app.sessions_selected == 0 { len - 1 } else { app.sessions_selected - 1 };
-            }
-        }
-        KeyCode::Down => {
-            if len > 0 {
-                app.sessions_selected = (app.sessions_selected + 1) % len;
-            }
-        }
-        KeyCode::Enter => {
-            let path = app.filtered_sessions().get(app.sessions_selected).map(|s| s.path.clone());
-            if let Some(p) = path {
-                app.resume_session_path(&p);
-            }
-        }
-        KeyCode::Backspace => {
-            app.sessions_query.pop();
-            app.sessions_selected = 0;
-        }
-        KeyCode::Char(ch) if !ctrl => {
-            app.sessions_query.push(ch);
-            app.sessions_selected = 0;
-        }
-        _ => {}
-    }
-}
-
-fn handle_diff_key(app: &mut App, key: KeyEvent) {
-    let len = app.snapshots.len();
-    match key.code {
-        KeyCode::Esc => app.close_modal(),
-        KeyCode::Up => {
-            if len > 0 {
-                app.diff_selected = if app.diff_selected == 0 { len - 1 } else { app.diff_selected - 1 };
-            }
-        }
-        KeyCode::Down => {
-            if len > 0 {
-                app.diff_selected = (app.diff_selected + 1) % len;
-            }
-        }
-        KeyCode::Char('u') | KeyCode::Char('U') if len > 0 => {
-            let idx = app.diff_selected.min(len - 1);
-            app.undo_snapshot_at(idx);
-        }
-        _ => {}
-    }
-}
-
-fn handle_tasks_key(app: &mut App, key: KeyEvent) {
-    let len = app.shell_tasks.len();
-    match key.code {
-        KeyCode::Esc => app.close_modal(),
-        KeyCode::Up => {
-            if len > 0 {
-                app.tasks_selected = if app.tasks_selected == 0 { len - 1 } else { app.tasks_selected - 1 };
-            }
-        }
-        KeyCode::Down if len > 0 => {
-            app.tasks_selected = (app.tasks_selected + 1) % len;
-        }
-        _ => {}
-    }
-}
-
-fn handle_palette_key(app: &mut App, key: KeyEvent, ctrl: bool) {
-    let items = build_palette_entries(app);
-    let len = items.len();
-    match key.code {
-        KeyCode::Esc => app.close_modal(),
-        KeyCode::Up => {
-            if len > 0 {
-                app.palette_selected = if app.palette_selected == 0 { len - 1 } else { app.palette_selected - 1 };
-            }
-        }
-        KeyCode::Down => {
-            if len > 0 {
-                app.palette_selected = (app.palette_selected + 1) % len;
-            }
-        }
-        KeyCode::Enter => {
-            if let Some(entry) = items.get(app.palette_selected).cloned() {
-                app.modal = ActiveModal::None;
-                match entry.action {
-                    PaletteAction::Slash(cmd) => app.execute_slash(cmd),
-                    PaletteAction::Provider(pid) => {
-                        app.config.active_provider = pid.to_string();
-                        let _ = app.config.save();
-                        app.anim.show_toast(
-                            format!("Provider → {pid}"),
-                            crate::tui::anim::ToastLevel::Success,
-                            Duration::from_secs(2),
-                        );
-                    }
-                    PaletteAction::Model(m) => {
-                        let pid = app.config.active_provider.clone();
-                        app.config.set_provider_model(&pid, m.clone());
-                        let _ = app.config.save();
-                        app.anim.show_toast(
-                            format!("Model → {m}"),
-                            crate::tui::anim::ToastLevel::Success,
-                            Duration::from_secs(2),
-                        );
-                    }
-                    PaletteAction::Session(p) => app.resume_session_path(&p),
-                    PaletteAction::AttachFile(f) => {
-                        if let Some(cmd_name) = f.strip_prefix("CUSTOM_CMD:") {
-                            app.execute_slash(cmd_name);
-                        } else {
-                            let prefix = if app.composer.text.is_empty() || app.composer.text.ends_with(' ') {
-                                ""
-                            } else {
-                                " "
-                            };
-                            app.composer.insert_str(&format!("{prefix}@{f} "));
-                        }
-                    }
+        AppEvent::PromptEnhanced(res) => {
+            app.enhancing_prompt = false;
+            match res {
+                Ok(better) => {
+                    app.composer.text = better;
+                    app.composer.cursor = app.composer.text.len();
+                    app.anim.show_toast(
+                        "Prompt enhanced (Alt+E)",
+                        crate::tui::anim::ToastLevel::Success,
+                        Duration::from_secs(2),
+                    );
+                }
+                Err(e) => {
+                    app.anim.show_toast(
+                        format!("Enhance failed: {e}"),
+                        crate::tui::anim::ToastLevel::Error,
+                        Duration::from_secs(3),
+                    );
                 }
             }
         }
-        KeyCode::Backspace => {
-            app.palette_query.pop();
-            app.palette_selected = 0;
-        }
-        KeyCode::Char(ch) if !ctrl => {
-            app.palette_query.push(ch);
-            app.palette_selected = 0;
-        }
-        _ => {}
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1194,6 +445,8 @@ mod tests {
                 input_tokens: 12_400,
                 output_tokens: 688,
                 thinking_tokens: 469,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
             },
             elapsed: Some(Duration::from_millis(1800)),
             tok_per_sec: Some(64.2),
@@ -1340,5 +593,327 @@ mod tests {
         // Syntax highlighter sanity check
         let hi = crate::tui::syntax::highlight_code_line("fn main() { let x = 42; }", "rs", "");
         assert!(hi.spans.len() > 4);
+    }
+
+    #[test]
+    fn renders_inline_working_indicator_with_50_word_bank() {
+        assert_eq!(crate::tui::anim::WORKING_WORDS.len(), 50);
+
+        let mut app = make_test_app();
+        app.view = ViewMode::Chat;
+        app.is_working = true;
+        app.anim.enabled = true;
+        app.anim.working_word_idx = 0; // "Discombobulating"
+        app.turn_started_at = Some(Instant::now());
+        app.push_item(crate::agent::message::TranscriptKind::UserPrompt {
+            text: "build login page".into(),
+            attached_summary: None,
+            timestamp: "3:27 PM".into(),
+        });
+
+        let backend = TestBackend::new(100, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut cache = TranscriptCache::default();
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+
+        let text = buffer_text(&term);
+        assert!(text.contains("Discombobulating…"));
+        assert!(text.contains("esc to cancel"));
+        assert!(!text.contains("discombobulating"));
+
+        // Disabling working words falls back to static "Working…"
+        app.anim.enabled = true;
+        app.anim.parts.working_words = false;
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        assert!(buffer_text(&term).contains("Working…"));
+
+        // Running tool renders cleanly with blinking yellow filled/outline dot (no "Running…"/"Editing…" text)
+        app.anim.spinner_tick = 0;
+        app.push_item(crate::agent::message::TranscriptKind::ToolGroup {
+            calls: vec![crate::agent::message::ToolCallEntry {
+                call_id: "e1".into(),
+                tool_name: "Edit".into(),
+                args_preview: "index.html".into(),
+                args_raw: "{}".into(),
+                status: crate::agent::message::ToolStatus::Running,
+                output: String::new(),
+                diff: None,
+                started_at: Instant::now(),
+                elapsed: None,
+            }],
+            expanded: false,
+        });
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let blink_filled = buffer_text(&term);
+        assert!(blink_filled.contains("● Edit(index.html)"));
+        assert!(!blink_filled.contains("Editing index.html…"));
+
+        app.anim.spinner_tick = 8; // toggles to outline yellow circle
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let blink_outline = buffer_text(&term);
+        assert!(blink_outline.contains("○ Edit(index.html)"));
+
+        // Fine-tune toggle: hide collapsed tool args
+        app.config.tool_display.show_args = false;
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        assert!(buffer_text(&term).contains("○ Edit"));
+        assert!(!buffer_text(&term).contains("Edit(index.html)"));
+    }
+
+    #[test]
+    fn low_verbosity_hides_thinking_and_merges_tools_and_thinking_collapses_top() {
+        let mut app = make_test_app();
+        app.view = ViewMode::Chat;
+        app.config.verbosity = Verbosity::Low;
+        app.push_item(crate::agent::message::TranscriptKind::ToolGroup {
+            calls: vec![crate::agent::message::ToolCallEntry {
+                call_id: "a1".into(),
+                tool_name: "Read".into(),
+                args_preview: "C:\\Users\\User\\Downloads\\hydratest\\very\\long\\path.txt".into(),
+                args_raw: "{}".into(),
+                status: crate::agent::message::ToolStatus::Success,
+                output: String::new(),
+                diff: None,
+                started_at: Instant::now(),
+                elapsed: None,
+            }],
+            expanded: false,
+        });
+        let long_thought = (1..=16)
+            .map(|i| format!("thought line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.push_item(crate::agent::message::TranscriptKind::Thinking {
+            text: long_thought,
+            started_at: Instant::now(),
+            elapsed: Some(Duration::from_secs(2)),
+            tokens: 120,
+            expanded: true,
+            done: true,
+        });
+        app.push_item(crate::agent::message::TranscriptKind::ToolGroup {
+            calls: vec![crate::agent::message::ToolCallEntry {
+                call_id: "a2".into(),
+                tool_name: "Edit".into(),
+                args_preview: "index.html".into(),
+                args_raw: "{}".into(),
+                status: crate::agent::message::ToolStatus::Success,
+                output: String::new(),
+                diff: None,
+                started_at: Instant::now(),
+                elapsed: None,
+            }],
+            expanded: false,
+        });
+
+        let backend = TestBackend::new(110, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut cache = TranscriptCache::default();
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let low = buffer_text(&term);
+        assert!(!low.contains("Thought for"));
+        assert!(!low.contains("thought line 16"));
+        // Both tool calls merged on the SAME line with expanded path!
+        assert!(low.lines().any(|l| l.contains("Read(") && l.contains("Edit(index.html)")));
+
+        // High verbosity: thinking collapses TOP and shows BOTTOM-most lines
+        app.config.verbosity = Verbosity::High;
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let high = buffer_text(&term);
+        assert!(high.contains("earlier lines"));
+        assert!(!high.contains("thought line 1\n"));
+        assert!(high.contains("thought line 16"));
+    }
+
+    #[test]
+    fn model_switch_echoes_from_and_to_models() {
+        let mut app = make_test_app();
+        let pid = app.config.active_provider.clone();
+        app.config.set_provider_model(&pid, "model-alpha".into());
+        app.view = ViewMode::Chat;
+        app.modal = ActiveModal::Models;
+        app.last_slash_opened = Some("/model".into());
+        app.model_modal.models = vec!["model-alpha".into(), "model-beta".into()];
+        app.model_modal.selected_idx = 1;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        handle_crossterm_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        );
+
+        assert_eq!(app.modal, ActiveModal::None);
+        assert_eq!(app.active_model(), "model-beta");
+        let last = app.transcript.last().expect("expected slash echo");
+        match &last.kind {
+            crate::agent::message::TranscriptKind::SlashEcho { command, note } => {
+                assert_eq!(command, "/model");
+                assert_eq!(note, "Switched model from model-alpha to model-beta");
+            }
+            other => panic!("expected SlashEcho, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_while_running_cancels_saves_partial_context_and_quits() {
+        let mut app = make_test_app();
+        app.session_id = format!("test_exit_running_{}", std::process::id());
+        app.view = ViewMode::Chat;
+        app.is_working = true;
+        let token = tokio_util::sync::CancellationToken::new();
+        app.cancel_token = Some(token.clone());
+        app.history
+            .push(crate::agent::message::ChatMessage::user("build app"));
+        app.push_item(crate::agent::message::TranscriptKind::UserPrompt {
+            text: "build app".into(),
+            attached_summary: None,
+            timestamp: "4:50 PM".into(),
+        });
+        app.push_item(crate::agent::message::TranscriptKind::AssistantText {
+            text: "Partial streamed reply".into(),
+            streaming: true,
+        });
+
+        // First /exit cancels active turn and waits briefly for TurnFinished.
+        app.execute_slash("/exit");
+        assert!(token.is_cancelled());
+        assert!(app.exit_requested);
+        assert!(!app.should_quit);
+
+        // Simulated TurnFinished saves partial assistant reply into history and quits.
+        let history = app.history.clone();
+        app.handle_agent_event(crate::events::AgentEvent::TurnFinished {
+            cancelled: true,
+            history,
+            allowed_tools: std::collections::HashSet::new(),
+        });
+        assert!(app.should_quit);
+        assert!(!app.is_working);
+        assert!(app
+            .history
+            .iter()
+            .any(|m| m.content.contains("Partial streamed reply")));
+
+        // Verify session file was persisted cleanly and clean it up.
+        let path = crate::config::sessions::sessions_dir().join(format!("{}.json", app.session_id));
+        assert!(path.exists(), "expected session file to be saved on /exit");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn model_probe_highlights_scrolls_and_marks_hidden() {
+        let mut app = make_test_app();
+        let pid = app.config.active_provider.clone();
+        app.modal = ActiveModal::Models;
+        app.model_modal.testing = true;
+        app.model_modal.models = vec![
+            "vendor/alpha".into(),
+            "vendor/beta".into(),
+            "vendor/gamma".into(),
+        ];
+        app.model_modal.probe_total = 3;
+
+        app.handle_provider_event(crate::events::ProviderEvent::ModelProbeStarted {
+            provider_id: pid.clone(),
+            model: "vendor/beta".into(),
+        });
+        assert_eq!(app.model_modal.selected_idx, 1);
+        assert!(app.model_modal.probing_models.contains("vendor/beta"));
+
+        let backend = TestBackend::new(90, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut cache = TranscriptCache::default();
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let rendered = buffer_text(&term);
+        assert!(rendered.contains("testing…"));
+
+        app.handle_provider_event(crate::events::ProviderEvent::ModelProbeResult {
+            provider_id: pid.clone(),
+            model: "vendor/beta".into(),
+            result: crate::events::ModelProbeResult::Failed("timeout 20s".into()),
+        });
+        assert!(app.config.is_model_hidden(&pid, "vendor/beta"));
+        assert!(!app.model_modal.probing_models.contains("vendor/beta"));
+        // Stays visible during the active sweep so rows don't jump around.
+        assert!(app.filtered_model_modal().contains(&"vendor/beta".to_string()));
+        // Hidden once the sweep completes.
+        app.handle_provider_event(crate::events::ProviderEvent::ModelProbeFinished {
+            provider_id: pid.clone(),
+            ok_count: 0,
+            failed_count: 1,
+            rate_limited_count: 0,
+        });
+        assert!(!app.filtered_model_modal().contains(&"vendor/beta".to_string()));
+    }
+
+    #[test]
+    fn multiedit_renders_as_individual_edit_calls() {
+        let mut app = make_test_app();
+        app.view = ViewMode::Chat;
+        app.config.verbosity = Verbosity::High;
+        app.push_item(crate::agent::message::TranscriptKind::ToolGroup {
+            calls: vec![crate::agent::message::ToolCallEntry {
+                call_id: "me1".into(),
+                tool_name: "MultiEdit".into(),
+                args_preview: "index.html (2 edits)".into(),
+                args_raw: r#"{"path":"src/index.html","edits":[{"old_string":"a","new_string":"b"},{"old_string":"c","new_string":"d"}]}"#.into(),
+                status: crate::agent::message::ToolStatus::Success,
+                output: "Applied 2 edits".into(),
+                diff: Some("-a\n+b\n-c\n+d\n".into()),
+                started_at: Instant::now(),
+                elapsed: Some(Duration::from_millis(20)),
+            }],
+            expanded: false,
+        });
+
+        let backend = TestBackend::new(100, 20);
+        let mut term = Terminal::new(backend).unwrap();
+        let mut cache = TranscriptCache::default();
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let high = buffer_text(&term);
+        assert!(!high.contains("MultiEdit"));
+        assert_eq!(high.matches("Edit(index.html)").count(), 2);
+
+        app.config.verbosity = Verbosity::Medium;
+        term.draw(|f| draw_frame(f, &mut app, &mut cache)).unwrap();
+        let med = buffer_text(&term);
+        assert!(med.contains("2 Edited"));
+    }
+
+    #[test]
+    fn permission_change_mid_task_applies_instantly() {
+        use crate::config::PermissionMode;
+        let mut app = make_test_app();
+        app.config.permission_mode = PermissionMode::Ask;
+        app.is_working = true;
+        let (mode_tx, mode_rx) = tokio::sync::watch::channel(PermissionMode::Ask);
+        app.live_mode_tx = Some(mode_tx);
+        let (resp_tx, mut resp_rx) = tokio::sync::oneshot::channel();
+        app.pending_permission = Some(crate::events::PermissionRequest {
+            tool_name: "Edit".into(),
+            preview: "index.html".into(),
+            respond_to: resp_tx,
+        });
+
+        app.execute_slash("/mode turbo");
+        assert_eq!(*mode_rx.borrow(), PermissionMode::Turbo);
+        assert!(app.pending_permission.is_none());
+        assert_eq!(
+            resp_rx.try_recv().unwrap(),
+            crate::events::PermissionDecision::AllowOnce
+        );
+
+        let (resp_tx2, mut resp_rx2) = tokio::sync::oneshot::channel();
+        app.pending_permission = Some(crate::events::PermissionRequest {
+            tool_name: "Edit".into(),
+            preview: "index.html".into(),
+            respond_to: resp_tx2,
+        });
+        app.execute_slash("/mode plan");
+        assert_eq!(*mode_rx.borrow(), PermissionMode::Plan);
+        assert_eq!(
+            resp_rx2.try_recv().unwrap(),
+            crate::events::PermissionDecision::Deny
+        );
     }
 }

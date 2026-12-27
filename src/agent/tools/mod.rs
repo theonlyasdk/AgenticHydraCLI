@@ -112,6 +112,61 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             }),
         ),
         ToolSpec::new(
+            "Delete",
+            "Delete a single file (never directories) inside the workspace. Snapshot-backed for /undo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path to delete" }
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolSpec::new(
+            "Move",
+            "Move or rename a file/directory inside the workspace. Creates destination parent directories.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Existing source path" },
+                    "to": { "type": "string", "description": "Destination path" }
+                },
+                "required": ["from", "to"]
+            }),
+        ),
+        ToolSpec::new(
+            "Skill",
+            "Load the full instructions of an available SKILL.md skill on demand (progressive disclosure).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact skill name from the Available Skills catalog" }
+                },
+                "required": ["name"]
+            }),
+        ),
+        ToolSpec::new(
+            "Todo",
+            "Update the visible task checklist shown in /plan so the user can track multi-step progress.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "done": { "type": "boolean" }
+                            },
+                            "required": ["content"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        ),
+        ToolSpec::new(
             "ListDir",
             "List files and subdirectories inside a directory.",
             json!({
@@ -176,7 +231,10 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Clear, self-contained task for the subagent" },
-                    "read_only": { "type": "boolean", "description": "If true (default), subagent can only read/search/fetch" }
+                    "read_only": { "type": "boolean", "description": "If true (default), subagent can only read/search/fetch" },
+                    "effort": { "type": "string", "enum": ["low", "medium", "high"], "description": "Reasoning effort for subagent (low=fast/short, medium=default, high=deeper)" },
+                    "budget_tokens": { "type": "integer", "description": "Optional token budget cap for this subagent run" },
+                    "isolate_worktree": { "type": "boolean", "description": "If true, run in an isolated detached git worktree with hydrated .env files (cleaned up after returning diff summary)" }
                 },
                 "required": ["task"]
             }),
@@ -213,12 +271,17 @@ pub fn all_tool_specs(mcp_tools: &[McpToolInfo]) -> Vec<ToolSpec> {
 pub fn read_only_tool_specs() -> Vec<ToolSpec> {
     tool_specs()
         .into_iter()
-        .filter(|s| matches!(s.name.as_str(), "Read" | "ListDir" | "Grep" | "Glob" | "WebFetch" | "WebSearch"))
+        .filter(|s| {
+            matches!(
+                s.name.as_str(),
+                "Read" | "ListDir" | "Grep" | "Glob" | "WebFetch" | "WebSearch" | "Skill"
+            )
+        })
         .collect()
 }
 
 pub fn is_mutating_tool(name: &str) -> bool {
-    matches!(name, "Create" | "Edit" | "MultiEdit" | "Bash") || name.starts_with("mcp__")
+    matches!(name, "Create" | "Edit" | "MultiEdit" | "Delete" | "Move" | "Bash") || name.starts_with("mcp__")
 }
 
 pub fn is_dangerous_command(cmd: &str) -> bool {
@@ -253,6 +316,87 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// Lexically normalizes `.` and `..` components without requiring the path to exist.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Resolves `raw` relative to `cwd` and, unless `allow_outside` is true, verifies the
+/// normalized target stays within `cwd` (preventing accidental escapes via `..` or absolute paths).
+pub fn resolve_path_checked(cwd: &Path, raw: &str, allow_outside: bool) -> Result<PathBuf, String> {
+    let target = resolve_path(cwd, raw);
+    if allow_outside {
+        return Ok(target);
+    }
+
+    let base_raw = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let base = normalize_lexical(&strip_verbatim_prefix(&base_raw));
+
+    // Canonicalize the deepest existing ancestor so symlinks inside cwd can't escape either.
+    let norm_target = normalize_lexical(&strip_verbatim_prefix(&target));
+    let mut probe = norm_target.as_path();
+    let mut suffix_parts = Vec::new();
+    let resolved_target = loop {
+        if probe.exists() {
+            if let Ok(canon) = std::fs::canonicalize(probe) {
+                let mut rebuilt = normalize_lexical(&strip_verbatim_prefix(&canon));
+                for part in suffix_parts.iter().rev() {
+                    rebuilt.push(part);
+                }
+                break rebuilt;
+            }
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix_parts.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break norm_target,
+        }
+    };
+
+    let inside = if cfg!(windows) {
+        let b = base.to_string_lossy().to_lowercase();
+        let t = resolved_target.to_string_lossy().to_lowercase();
+        t == b || t.starts_with(&format!("{}\\", b.trim_end_matches(['\\', '/'])))
+            || t.starts_with(&format!("{}/", b.trim_end_matches(['\\', '/'])))
+    } else {
+        resolved_target.starts_with(&base)
+    };
+
+    if inside {
+        Ok(target)
+    } else {
+        Err(format!(
+            "Blocked path outside workspace ({}): {}. Set `allow_outside_cwd = true` in config.toml to permit external writes.",
+            base.display(),
+            raw.trim()
+        ))
+    }
+}
+
 pub fn format_args_preview(tool_name: &str, args_raw: &str, cwd: &Path, max_cols: usize) -> String {
     let parsed: Value = serde_json::from_str(args_raw).unwrap_or(Value::Null);
     let cwd_str = cwd.to_string_lossy();
@@ -267,13 +411,27 @@ pub fn format_args_preview(tool_name: &str, args_raw: &str, cwd: &Path, max_cols
     };
 
     match tool_name {
-        "Read" | "Create" | "Edit" | "ListDir" => {
+        "Read" | "Create" | "Edit" | "Delete" | "ListDir" => {
             if let Some(path) = parsed.get("path").and_then(|v| v.as_str()) {
                 return compact_path(path);
             }
             if tool_name == "ListDir" {
                 return ".".to_string();
             }
+        }
+        "Move" => {
+            let from = parsed.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+            let to = parsed.get("to").and_then(|v| v.as_str()).unwrap_or("?");
+            return single_line_preview(&format!("{from} → {to}"), max_cols);
+        }
+        "Skill" => {
+            if let Some(name) = parsed.get("name").and_then(|v| v.as_str()) {
+                return single_line_preview(name, max_cols);
+            }
+        }
+        "Todo" => {
+            let n = parsed.get("items").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            return format!("{n} item(s)");
         }
         "MultiEdit" => {
             if let Some(path) = parsed.get("path").and_then(|v| v.as_str()) {
@@ -328,6 +486,7 @@ pub fn format_args_preview(tool_name: &str, args_raw: &str, cwd: &Path, max_cols
     single_line_preview(args_raw, max_cols)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_tool(
     name: &str,
     args_raw: &str,
@@ -336,6 +495,7 @@ pub async fn execute_tool(
     line_tx: Option<mpsc::UnboundedSender<String>>,
     mcp_servers: &[McpServerConfig],
     mcp_tools: &[McpToolInfo],
+    allow_outside_cwd: bool,
 ) -> (ToolExecutionOutput, Option<FileSnapshot>) {
     let args: Value = match serde_json::from_str(args_raw) {
         Ok(v) => v,
@@ -345,56 +505,86 @@ pub async fn execute_tool(
     match name {
         "Read" => (fs::read_file(&args, cwd).await, None),
         "Create" => {
-            let snap_prep = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-                let p = resolve_path(cwd, raw);
-                let orig = std::fs::read_to_string(&p).ok();
-                (p, raw.to_string(), orig)
-            });
+            let Some(raw) = args.get("path").and_then(|v| v.as_str()) else {
+                return (ToolExecutionOutput::err("Missing required argument: path"), None);
+            };
+            let p = match resolve_path_checked(cwd, raw, allow_outside_cwd) {
+                Ok(p) => p,
+                Err(e) => return (ToolExecutionOutput::err(e), None),
+            };
+            let orig = std::fs::read_to_string(&p).ok();
+            let disp = raw.to_string();
             let res = fs::create_file(&args, cwd).await;
             let snap = if res.success {
-                snap_prep.and_then(|(p, disp, orig)| {
-                    let new_c = args.get("content").and_then(|v| v.as_str())?;
-                    Some(FileSnapshot::from_write(p, disp, orig, new_c, current_timestamp()))
-                })
+                args.get("content")
+                    .and_then(|v| v.as_str())
+                    .map(|new_c| FileSnapshot::from_write(p, disp, orig, new_c, current_timestamp()))
             } else {
                 None
             };
             (res, snap)
         }
         "Edit" => {
-            let snap_prep = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-                let p = resolve_path(cwd, raw);
-                let orig = std::fs::read_to_string(&p).ok();
-                (p, raw.to_string(), orig)
-            });
+            let Some(raw) = args.get("path").and_then(|v| v.as_str()) else {
+                return (ToolExecutionOutput::err("Missing required argument: path"), None);
+            };
+            let p = match resolve_path_checked(cwd, raw, allow_outside_cwd) {
+                Ok(p) => p,
+                Err(e) => return (ToolExecutionOutput::err(e), None),
+            };
+            let orig = std::fs::read_to_string(&p).ok();
+            let disp = raw.to_string();
             let res = fs::edit_file(&args, cwd).await;
             let snap = if res.success {
-                snap_prep.and_then(|(p, disp, orig)| {
-                    let new_c = std::fs::read_to_string(&p).ok()?;
-                    Some(FileSnapshot::from_write(p, disp, orig, &new_c, current_timestamp()))
-                })
+                std::fs::read_to_string(&p)
+                    .ok()
+                    .map(|new_c| FileSnapshot::from_write(p, disp, orig, &new_c, current_timestamp()))
             } else {
                 None
             };
             (res, snap)
         }
         "MultiEdit" => {
-            let snap_prep = args.get("path").and_then(|v| v.as_str()).map(|raw| {
-                let p = resolve_path(cwd, raw);
-                let orig = std::fs::read_to_string(&p).ok();
-                (p, raw.to_string(), orig)
-            });
+            let Some(raw) = args.get("path").and_then(|v| v.as_str()) else {
+                return (ToolExecutionOutput::err("Missing required argument: path"), None);
+            };
+            let p = match resolve_path_checked(cwd, raw, allow_outside_cwd) {
+                Ok(p) => p,
+                Err(e) => return (ToolExecutionOutput::err(e), None),
+            };
+            let orig = std::fs::read_to_string(&p).ok();
+            let disp = raw.to_string();
             let res = fs::multi_edit_file(&args, cwd).await;
             let snap = if res.success {
-                snap_prep.and_then(|(p, disp, orig)| {
-                    let new_c = std::fs::read_to_string(&p).ok()?;
-                    Some(FileSnapshot::from_write(p, disp, orig, &new_c, current_timestamp()))
+                std::fs::read_to_string(&p)
+                    .ok()
+                    .map(|new_c| FileSnapshot::from_write(p, disp, orig, &new_c, current_timestamp()))
+            } else {
+                None
+            };
+            (res, snap)
+        }
+        "Delete" => {
+            let Some(raw) = args.get("path").and_then(|v| v.as_str()) else {
+                return (ToolExecutionOutput::err("Missing required argument: path"), None);
+            };
+            let snap_prep = resolve_path_checked(cwd, raw, allow_outside_cwd)
+                .ok()
+                .and_then(|p| {
+                    let old = std::fs::read_to_string(&p).ok()?;
+                    Some((p, raw.to_string(), old))
+                });
+            let res = fs::delete_file(&args, cwd, allow_outside_cwd).await;
+            let snap = if res.success {
+                snap_prep.map(|(p, disp, old)| {
+                    FileSnapshot::from_write(p, disp, Some(old), "", current_timestamp())
                 })
             } else {
                 None
             };
             (res, snap)
         }
+        "Move" => (fs::move_file(&args, cwd, allow_outside_cwd).await, None),
         "ListDir" => (fs::list_dir(&args, cwd).await, None),
         "Grep" => {
             let cwd_buf = cwd.to_path_buf();
@@ -425,5 +615,23 @@ pub async fn execute_tool(
             }
             (ToolExecutionOutput::err(format!("Unknown tool: {other}")), None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_path_checked_blocks_escape_unless_allowed() {
+        let dir = std::env::temp_dir().join(format!("hydra_path_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(resolve_path_checked(&dir, "src/main.rs", false).is_ok());
+        assert!(resolve_path_checked(&dir, "../outside.txt", false).is_err());
+        assert!(resolve_path_checked(&dir, "../outside.txt", true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

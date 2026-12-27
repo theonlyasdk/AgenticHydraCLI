@@ -147,8 +147,10 @@ pub fn list_dir_completions(cwd: &Path, raw_arg: &str, limit: usize) -> Vec<Stri
     };
 
     let mut out = Vec::new();
-    // Always offer parent directory when empty or typing dots
-    if (needle.is_empty() || "..".starts_with(&needle)) && base_dir.parent().is_some() {
+    let show_parent = (cleaned.is_empty() || needle.starts_with('.')) && base_dir.parent().is_some();
+
+    // Put explicit dot-prefix parent navigation first (e.g. `/cd ..` or `/cd foo/..`).
+    if show_parent && needle.starts_with('.') {
         out.push(format!("{parent_prefix}../"));
     }
 
@@ -186,6 +188,11 @@ pub fn list_dir_completions(cwd: &Path, raw_arg: &str, limit: usize) -> Vec<Stri
         }
     }
 
+    // On bare `/cd `, append `../` at the end so it never hijacks the first match.
+    if show_parent && cleaned.is_empty() && out.len() < limit {
+        out.push(format!("{parent_prefix}../"));
+    }
+
     out.truncate(limit);
     out
 }
@@ -206,10 +213,19 @@ mod tests {
         assert!(all.contains(&"alpha/".to_string()));
         assert!(all.contains(&"beta/".to_string()));
         assert!(all.contains(&"../".to_string()));
+        assert_eq!(all.last().map(String::as_str), Some("../"));
         assert!(!all.iter().any(|s| s.contains("not_a_dir")));
 
         let nested = list_dir_completions(&base, "alpha/", 20);
-        assert!(nested.contains(&"alpha/nested/".to_string()));
+        assert_eq!(nested, vec!["alpha/nested/".to_string()]);
+        assert!(!nested.iter().any(|s| s.contains("..")));
+
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        let empty = list_dir_completions(&base, "empty/", 20);
+        assert!(empty.is_empty());
+
+        let parent_explicit = list_dir_completions(&base, "alpha/..", 20);
+        assert_eq!(parent_explicit, vec!["alpha/../".to_string()]);
 
         let filtered = list_dir_completions(&base, "be", 20);
         assert_eq!(filtered, vec!["beta/".to_string()]);

@@ -9,7 +9,7 @@ use crate::app::{ActiveModal, App};
 use crate::config::providers::short_model_label;
 use crate::tui::anim::ToastLevel;
 use crate::tui::clipboard::format_bytes;
-use crate::tui::text_util::{format_duration, truncate_end, truncate_middle};
+use crate::tui::text_util::{truncate_end, truncate_middle};
 use crate::tui::theme::{
     composer_rule_color, ctx_color, permission_mode_color, ACCENT_BLUE, ACCENT_BRIGHT,
     ACCENT_PRIMARY, BORDER_SUBTLE, STATUS_ERR, STATUS_OK, STATUS_WARN, SURFACE_ELEVATED,
@@ -232,7 +232,7 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     // 1. Top horizontal gradient rule (cyan -> sky -> indigo -> purple; shimmers when working!)
     let mut grad_spans = Vec::with_capacity(area.width as usize);
     let denom = (area.width.saturating_sub(1)).max(1) as f32;
-    let animate_bar = app.is_working && app.anim.enabled;
+    let animate_bar = app.is_working && app.anim.shimmer_enabled();
     for i in 0..area.width {
         let pos = i as f32 / denom;
         let color = composer_rule_color(pos, app.anim.shimmer_phase, animate_bar);
@@ -321,7 +321,7 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
         let cmd_budget = (area.width as usize).saturating_sub(24 + last_line.len()).max(10);
         let ticker = Line::from(vec![
             Span::styled(
-                format!(" {} ", app.anim.pulse_dot_char()),
+                format!(" {} ", app.anim.running_tool_dot_char()),
                 Style::default().fg(STATUS_WARN),
             ),
             Span::styled(format!("[{}] ", task.started_label), Style::default().fg(TEXT_DIM)),
@@ -561,17 +561,7 @@ pub fn render_composer(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let left_text = if app.is_working {
-        let mut s = format!("  {} working", app.anim.spinner_char());
-        if app.config.show_perf_metrics {
-            if let Some(started) = app.turn_started_at {
-                s.push_str(&format!(" · {}", format_duration(started.elapsed())));
-            }
-            if let Some(tps) = app.live_tok_per_sec() {
-                s.push_str(&format!(" · {tps:.1} tok/s"));
-            }
-        }
-        s.push_str(" · esc to cancel");
-        truncate_end(&s, area.width.saturating_sub(36) as usize)
+        "  esc to cancel".to_string()
     } else if slash_open || cd_open || at_open {
         "  esc to cancel".to_string()
     } else {

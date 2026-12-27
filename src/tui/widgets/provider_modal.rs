@@ -144,14 +144,19 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
 
     // Row 1: API Key
     let key_focused = !pm.focus_sidebar && pm.field == ProviderField::ApiKey;
+    let streamer = app.config.streamer_mode;
     let key_display = if !pm.api_key_input.is_empty() {
-        if pm.reveal_key {
+        if streamer {
+            "•••••••• (streamer mode)".to_string()
+        } else if pm.reveal_key {
             pm.api_key_input.clone()
         } else {
             mask_key(&pm.api_key_input)
         }
     } else if let (Some(existing), _) = resolve_key(&app.config, preset.id) {
-        if pm.reveal_key {
+        if streamer {
+            format!("•••••••• ({})", pm.key_source.badge())
+        } else if pm.reveal_key {
             existing
         } else {
             format!("{} ({})", mask_key(&existing), pm.key_source.badge())
@@ -174,13 +179,18 @@ pub fn render_provider_modal(frame: &mut Frame, area: Rect, app: &App) {
 
     // Row 2: Base URL
     let url_focused = !pm.focus_sidebar && pm.field == ProviderField::BaseUrl;
+    let url_display = crate::agent::scrub::redact_url_for_display(
+        &pm.base_url_input,
+        pm.base_url_input.trim_end_matches('/') == preset.default_base_url.trim_end_matches('/'),
+        streamer,
+    );
     y = render_flat_row(
         frame,
         form.x,
         y,
         form.width,
         "Base URL",
-        &truncate_end(&pm.base_url_input, value_w),
+        &truncate_end(&url_display, value_w),
         label_w,
         url_focused,
         false,

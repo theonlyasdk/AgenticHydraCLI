@@ -32,6 +32,7 @@ use crate::tui::{init_terminal, install_panic_hook, restore_terminal, run_loop};
 #[derive(Debug, Default)]
 struct CliOptions {
     continue_last: bool,
+    force_new: bool,
     prompt: Option<String>,
     output_json: bool,
     max_steps: usize,
@@ -65,6 +66,9 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> CliOptions {
         match arg.as_str() {
             "--continue" | "-c" => {
                 opts.continue_last = true;
+            }
+            "--new" | "-n" => {
+                opts.force_new = true;
             }
             "--prompt" | "-p" => {
                 if let Some(p) = args.next() {
@@ -152,6 +156,7 @@ fn apply_cli_overrides(cfg: &mut AppConfig, cwd: &mut PathBuf) -> CliOptions {
                        --mode <ask|auto|turbo|plan>   Permission mode\n\
                        --import <FILE>                Import a Hydra mobile config JSON file\n\
                        -c, --continue                 Resume the most recent saved session\n\
+                       -n, --new                      Start a fresh session (skip auto-resume)\n\
                        -h, --help                     Print this help\n\
                        -V, --version                  Print version\n",
                     env!("CARGO_PKG_VERSION")
@@ -202,6 +207,7 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
     let model = cfg.effective_model(preset.id);
     let memory = load_project_memory(&cwd);
     let project_settings = ProjectSettings::load(&cwd);
+    let skills = crate::agent::skills::load_skills(&cwd, project_settings.as_ref());
     let project_trusted = cfg.is_project_trusted(&cwd);
 
     // Probe configured MCP servers once so headless mode can call MCP tools too.
@@ -213,7 +219,15 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
         }
     }
 
-    let sys = build_system_prompt(&cwd, cfg.permission_mode, &model, memory.as_ref());
+    let effective_mode = project_settings
+        .as_ref()
+        .and_then(|p| {
+            let branch = crate::config::project::current_git_branch(&cwd);
+            p.mode_for_branch(branch.as_deref()).map(|(m, _)| m)
+        })
+        .unwrap_or(cfg.permission_mode);
+
+    let sys = build_system_prompt(&cwd, effective_mode, &model, memory.as_ref(), &skills);
     let history = vec![ChatMessage::system(sys), ChatMessage::user(full_prompt)];
 
     let runtime = ProviderRuntime {
@@ -224,6 +238,7 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
         model: model.clone(),
         max_output_tokens: cfg.max_output_tokens,
         thinking_enabled: cfg.thinking_enabled,
+        prompt_cache_enabled: cfg.prompt_cache_enabled,
         rate_limit: RateLimitPolicy::for_provider(
             preset.id,
             cfg.prevent_rate_limits,
@@ -231,6 +246,35 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
             cfg.requests_per_minute,
         ),
     };
+
+    let mut fallback_runtimes = Vec::new();
+    for fb_id in &cfg.fallback_providers {
+        if fb_id == preset.id {
+            continue;
+        }
+        if let Some(fb_preset) = find_preset(fb_id) {
+            let (fb_key, _) = resolve_key(&cfg, fb_preset.id);
+            if fb_preset.requires_key && fb_key.is_none() {
+                continue;
+            }
+            fallback_runtimes.push(ProviderRuntime {
+                provider_id: fb_preset.id.to_string(),
+                api_style: fb_preset.api_style,
+                base_url: cfg.effective_base_url(fb_preset.id),
+                api_key: fb_key,
+                model: cfg.effective_model(fb_preset.id),
+                max_output_tokens: cfg.max_output_tokens,
+                thinking_enabled: cfg.thinking_enabled,
+                prompt_cache_enabled: cfg.prompt_cache_enabled,
+                rate_limit: RateLimitPolicy::for_provider(
+                    fb_preset.id,
+                    cfg.prevent_rate_limits,
+                    cfg.resume_on_rate_limit,
+                    cfg.requests_per_minute,
+                ),
+            });
+        }
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
@@ -240,9 +284,11 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
         AgentTurnParams {
             _turn_id: 1,
             runtime,
+            fallback_runtimes,
             fast_model: cfg.fast_model.clone(),
             cwd: cwd.clone(),
-            mode: cfg.permission_mode,
+            mode: effective_mode,
+            live_mode: None,
             history,
             session_allowed_tools: Default::default(),
             cancel: cancel.clone(),
@@ -254,8 +300,13 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
             scrub_secrets: cfg.scrub_secrets,
             auto_compact: cfg.auto_compact,
             auto_compact_threshold: cfg.auto_compact_threshold,
-            context_window: cfg.context_window,
+            context_window: cfg.effective_context_window(&model),
             max_steps: opts.max_steps,
+            session_token_budget: cfg.session_token_budget,
+            session_tokens_used: 0,
+            delegate_token_budget: cfg.delegate_token_budget,
+            allow_outside_cwd: cfg.allow_outside_cwd,
+            skills,
         },
         tx,
     );
@@ -313,6 +364,9 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
             AppEvent::Agent(AgentEvent::RateLimitWait { wait_ms }) => {
                 eprintln!("[rate-limit] waiting {:.1}s before resuming…", wait_ms as f64 / 1000.0);
             }
+            AppEvent::Agent(AgentEvent::ProviderFailover { from, to, reason }) => {
+                eprintln!("[failover] {from} → {to} ({reason})");
+            }
             AppEvent::Agent(AgentEvent::TurnFinished { cancelled, .. }) => {
                 if cancelled {
                     exit_code = 130;
@@ -338,6 +392,8 @@ async fn run_headless(cfg: AppConfig, cwd: PathBuf, prompt: String, opts: CliOpt
                 "input_tokens": total_usage.input_tokens,
                 "output_tokens": total_usage.output_tokens,
                 "thinking_tokens": total_usage.thinking_tokens,
+                "cache_read_tokens": total_usage.cache_read_tokens,
+                "cache_creation_tokens": total_usage.cache_creation_tokens,
             },
             "elapsed_ms": started.elapsed().as_millis(),
             "error": err_msg,
@@ -377,9 +433,16 @@ async fn main() -> Result<()> {
     }
     if opts.continue_last {
         app.resume_latest_session();
+    } else if app.config.auto_resume && !opts.force_new {
+        app.resume_latest_session_for_cwd();
     }
 
     let res = run_loop(&mut terminal, &mut app, app_rx).await;
+    if app.is_working {
+        app.finish_interrupted_turn_and_persist();
+    } else {
+        app.persist_current_session();
+    }
     restore_terminal();
     res
 }

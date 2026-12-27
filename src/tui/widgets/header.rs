@@ -114,7 +114,11 @@ pub fn render_startup_box(frame: &mut Frame, area: Rect, app: &App) {
     if sub_y < inner.y + inner.height - 1 {
         let key_set = app.active_key_status().is_set() || !preset.requires_key;
         let sub_line = if key_set {
-            let cwd_str = truncate_middle(&app.cwd.display().to_string(), content_w as usize - 2);
+            let cwd_raw = crate::agent::scrub::redact_path_for_display(
+                &app.cwd.display().to_string(),
+                app.config.streamer_mode,
+            );
+            let cwd_str = truncate_middle(&cwd_raw, content_w as usize - 2);
             Line::from(Span::styled(cwd_str, Style::default().fg(TEXT_DIM)))
         } else {
             Line::from(vec![
@@ -168,7 +172,11 @@ pub fn render_compact_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" · ", Style::default().fg(TEXT_DIM)),
         Span::styled(preset.display_name, Style::default().fg(TEXT_MUTED)),
     ]);
-    let cwd_str = truncate_middle(&app.cwd.display().to_string(), text_w as usize);
+    let cwd_raw = crate::agent::scrub::redact_path_for_display(
+        &app.cwd.display().to_string(),
+        app.config.streamer_mode,
+    );
+    let cwd_str = truncate_middle(&cwd_raw, text_w as usize);
     let line3 = if let Some(ref mem) = app.project_memory {
         Line::from(vec![
             Span::styled(cwd_str, Style::default().fg(TEXT_DIM)),
